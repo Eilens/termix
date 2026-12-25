@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>Termix</title>
+<link rel="stylesheet" href="vendor/xterm.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- 顶栏：对标 Termius 原版 —— Vaults / SFTP / 会话标签 + 窗口控制 -->
+  <header id="topbar">
+    <div class="topbar-left">
+      <button id="top-tab-vaults" class="top-tab active" data-i18n-title="top.vaults">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/></svg>
+        <span data-i18n="top.vaults">Vaults</span>
+      </button>
+      <button id="top-tab-sftp" class="top-tab" data-i18n-title="top.sftp">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span data-i18n="top.sftp">SFTP</span>
+      </button>
+      <div id="session-tabs"></div>
+      <button id="btn-new-host-top" class="top-plus" data-i18n-title="top.new_host_tip">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
+    </div>
+    <div class="topbar-spacer"></div>
+    <div class="topbar-right">
+      <button id="btn-topbar-sidebar" class="topbar-icon-btn" data-i18n-title="ts.toggle_tip" title="主题与字体">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor"/></svg>
+      </button>
+      <button id="win-min" class="win-btn" title="最小化">
+        <svg width="11" height="11" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1" fill="currentColor"/></svg>
+      </button>
+      <button id="win-max" class="win-btn" title="最大化/还原">
+        <svg width="11" height="11" viewBox="0 0 12 12"><rect x="1.5" y="1.5" width="9" height="9" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+      <button id="win-close" class="win-btn win-close" title="关闭">
+        <svg width="11" height="11" viewBox="0 0 12 12"><path d="M1.5 1.5l9 9M10.5 1.5l-9 9" stroke="currentColor" stroke-width="1.2" fill="none"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="body">
+    <nav id="sidenav">
+      <button class="nav-item active" data-nav="hosts">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+        <span data-i18n="nav.hosts">Hosts</span>
+      </button>
+      <button class="nav-item" data-nav="keychain">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg>
+        <span data-i18n="nav.keychain">Keychain</span>
+      </button>
+      <button class="nav-item" data-nav="forwarding">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 17 20 12 15 7"/><path d="M4 18v-2a4 4 0 0 1 4-4h12"/></svg>
+        <span data-i18n="nav.forwarding">Port Forwarding</span>
+      </button>
+      <button class="nav-item" data-nav="snippets">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+        <span data-i18n="nav.snippets">Snippets</span>
+      </button>
+      <button class="nav-item" data-nav="known">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span data-i18n="nav.known">Known Hosts</span>
+      </button>
+      <button class="nav-item" data-nav="logs">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <span data-i18n="nav.logs">Logs</span>
+      </button>
+      <div class="nav-spacer"></div>
+      <button class="nav-item" data-nav="settings">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span data-i18n="nav.settings">Settings</span>
+      </button>
+    </nav>
+
+    <main id="main">
+      <!-- 1. 主机管理页 -->
+      <div id="home-view" class="main-view active">
+        <div class="home-inner">
+          <div class="search-bar">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <input id="search-input" type="text" data-i18n-placeholder="hosts.search_ph" placeholder="Find a host or ssh user@hostname...">
+            <button id="btn-search-connect" class="btn-subtle" data-i18n="hosts.connect">Connect</button>
+          </div>
+
+          <div class="toolbar">
+            <div class="toolbar-left">
+              <button id="btn-new-host" class="btn-primary-sm">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                <span data-i18n="hosts.new_host">New host</span>
+              </button>
+              <button id="btn-local-cmd" class="btn-tool" data-i18n-title="hosts.terminal_tip">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                <span data-i18n="hosts.terminal">Terminal</span>
+              </button>
+              <button id="btn-open-sftp" class="btn-tool">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                <span data-i18n="top.sftp">SFTP</span>
+              </button>
+              <button id="btn-clear-filter" class="btn-tool" data-i18n="hosts.clear_filter" hidden>清除分组筛选 ×</button>
+            </div>
+            <div class="toolbar-right">
+              <span id="host-count" class="toolbar-hint"></span>
+              <select id="host-sort" class="tool-select">
+                <option value="group" data-i18n="hosts.sort_group">按分组</option>
+                <option value="name" data-i18n="hosts.sort_name">按名称</option>
+                <option value="recent" data-i18n="hosts.sort_recent">按最近连接</option>
+              </select>
+              <button id="btn-view-grid" class="icon-toggle active" title="网格视图">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              </button>
+              <button id="btn-view-list" class="icon-toggle" title="列表视图">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- 最近连接 -->
+          <div id="recent-wrap" hidden>
+            <div class="section-title"><span data-i18n="hosts.recent">Recent</span> <span class="section-meta" id="recent-meta"></span></div>
+            <div id="recent-cards" class="host-grid recent-grid"></div>
+          </div>
+
+          <div class="section-head-row" style="margin: 14px 0 9px">
+            <div class="section-title" style="margin:0"><span data-i18n="hosts.groups">Groups</span> <span class="section-meta" id="groups-meta"></span></div>
+            <button id="btn-new-group" class="btn-tool" data-i18n="hosts.new_group">+ New group</button>
+          </div>
+          <div id="groups" class="group-row"></div>
+
+          <div class="section-title"><span data-i18n="hosts.title">Hosts</span> <span class="section-meta" id="hosts-meta"></span></div>
+          <div id="host-cards" class="host-grid"></div>
+        </div>
+      </div>
+
+      <!-- 2. 终端会话页 -->
+      <div id="term-view" class="main-view">
+        <div id="term-main-row">
+          <div id="term-pane-wrap">
+            <div id="ws-bar" hidden>
+              <div class="ws-bar-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                <span id="ws-bar-title">Workspace</span>
+                <span id="ws-bar-count" class="pill info">2 panes</span>
+              </div>
+              <div class="ws-bar-right">
+                <button id="ws-layout-row" class="ws-btn" title="左右分屏">左右</button>
+                <button id="ws-layout-col" class="ws-btn" title="上下分屏">上下</button>
+                <button id="ws-ungroup" class="ws-btn" title="拆分为独立标签（不断开连接）">拆分</button>
+              </div>
+            </div>
+            <div id="term-stack"></div>
+            <!-- Termius 风格连接动画与实时日志层 -->
+            <div id="conn-overlay" hidden>
+              <div class="conn-card">
+                <div class="conn-header">
+                  <div class="conn-identity">
+                    <div id="conn-icon" class="conn-icon icon-blue"></div>
+                    <div class="conn-meta">
+                      <div id="conn-title" class="conn-title"></div>
+                      <div id="conn-subtitle" class="conn-subtitle"></div>
+                    </div>
+                  </div>
+                  <div class="conn-head-actions">
+                    <button id="conn-toggle-logs" class="conn-logs-btn" type="button" data-i18n="conn.show_logs">显示日志</button>
+                  </div>
+                </div>
+
+                <div class="conn-track-wrap">
+                  <div id="conn-node-left" class="conn-node active" title="Local">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+                  </div>
+                  <div class="conn-track">
+                    <div id="conn-bar-fill" class="conn-bar-fill"></div>
+                    <div class="conn-bar-beam"></div>
+                  </div>
+                  <div id="conn-node-right" class="conn-node" title="Terminal">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                  </div>
+                </div>
+
+                <div class="conn-status-row">
+                  <span id="conn-stage-text" class="conn-stage-text"></span>
+                  <span id="conn-elapsed" class="conn-elapsed mono"></span>
+                </div>
+
+                <div id="conn-error-banner" class="conn-error-banner" hidden></div>
+
+                <div id="conn-actions" class="conn-actions" hidden>
+                  <button id="conn-retry-btn" class="btn-primary-sm" type="button" data-i18n="conn.retry">重试</button>
+                  <button id="conn-back-btn" class="btn-tool" type="button" data-i18n="conn.back">返回</button>
+                </div>
+
+                <div id="conn-logs-panel" class="conn-logs-panel" hidden>
+                  <div class="conn-logs-head">
+                    <span class="conn-logs-title" data-i18n="conn.logs_title">连接日志</span>
+                    <button id="conn-copy-logs" class="conn-copy-btn" type="button" data-i18n="conn.copy_logs">复制日志</button>
+                  </div>
+                  <div id="conn-logs-body" class="conn-logs-body"></div>
+                </div>
+              </div>
+            </div>
+            <!-- Xshell 风格快速命令栏（Quick Command Set，与 Snippets 数据互通） -->
+            <div id="quick-cmd-bar" hidden>
+              <select id="qc-group-select" class="qc-select" title="切换命令集分组"></select>
+              <div id="qc-buttons" class="qc-buttons"></div>
+              <button id="qc-add-btn" class="qc-add" title="新增快速命令">+</button>
+            </div>
+            <div id="statusbar">
+              <span id="status">未连接</span>
+              <div class="status-right">
+                <button id="btn-toggle-qc" class="qc-chevron-btn" title="展开/收起快速命令栏">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <button id="btn-term-snippets" class="status-btn" title="插入快捷命令">Snippets</button>
+                <button id="btn-term-theme" class="status-btn status-icon-btn" data-i18n-title="ts.toggle_tip" title="主题与字体">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor"/></svg>
+                </button>
+              </div>
+            </div>
+            <div id="snippet-drawer" hidden>
+              <div class="drawer-head">
+                <span>点击插入到当前终端</span>
+                <button id="btn-close-drawer" class="icon-btn">×</button>
+              </div>
+              <div id="drawer-list"></div>
+            </div>
+            <div id="zmodem-card" hidden>
+              <div class="zm-head">
+                <span id="zm-badge" class="pill info">↓ 下载</span>
+                <span id="zm-name" class="zm-name"></span>
+                <button id="zm-close" class="icon-btn" title="隐藏">×</button>
+              </div>
+              <div class="zm-track"><div id="zm-bar" class="zm-bar"></div></div>
+              <div class="zm-meta">
+                <span id="zm-size">0 B / 0 B</span>
+                <span id="zm-speed">0 KB/s</span>
+                <span id="zm-pct">0%</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧面板：对标 Termius（Snippets / History / Themes & Font） -->
+          <aside id="term-sidebar" hidden>
+            <div class="ts-header">
+              <div class="ts-tabs">
+                <button class="ts-tab-btn" data-ts-tab="snippets" data-i18n-title="nav.snippets" title="Snippets">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H6a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-2"/></svg>
+                </button>
+                <button class="ts-tab-btn" data-ts-tab="history" data-i18n-title="nav.logs" title="Logs">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>
+                </button>
+                <button class="ts-tab-btn active" data-ts-tab="themes" data-i18n-title="ts.themes" title="Themes">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor"/></svg>
+                </button>
+              </div>
+              <button id="ts-close-btn" class="ts-close-btn" data-i18n-title="common.close" title="关闭">×</button>
+            </div>
+
+            <!-- 主题与字体面板 -->
+            <div id="ts-panel-themes" class="ts-panel">
+              <div id="ts-themes-main" class="ts-scroll">
+                <button id="ts-open-font" class="ts-row-link">
+                  <span data-i18n="ts.font">Font</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                </button>
+                <div class="ts-divider"></div>
+                <div class="ts-section-title" data-i18n="ts.themes">Themes</div>
+                <div id="ts-theme-list" class="ts-theme-list"></div>
+              </div>
+
+              <!-- 字体子面板 -->
+              <div id="ts-font-view" class="ts-scroll" hidden>
+                <button id="ts-back-themes" class="ts-back-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                  <span data-i18n="ts.font">Font</span>
+                </button>
+                <div class="ts-divider"></div>
+                <div class="ts-font-group">
+                  <div class="ts-font-label" data-i18n="set.font_family">终端字体</div>
+                  <select id="ts-font-family" class="tool-select ts-full-ctrl">
+                    <option value="Cascadia Mono, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Courier New&quot;, monospace">Cascadia Mono</option>
+                    <option value="&quot;SF Mono&quot;, Menlo, Monaco, Consolas, monospace">SF Mono / Menlo (macOS)</option>
+                    <option value="Consolas, &quot;Cascadia Mono&quot;, Menlo, &quot;Courier New&quot;, monospace">Consolas</option>
+                    <option value="&quot;JetBrains Mono&quot;, &quot;SF Mono&quot;, Menlo, &quot;Cascadia Mono&quot;, Consolas, monospace">JetBrains Mono</option>
+                    <option value="&quot;Fira Code&quot;, &quot;SF Mono&quot;, Menlo, &quot;Cascadia Mono&quot;, Consolas, monospace">Fira Code</option>
+                    <option value="&quot;Courier New&quot;, monospace">Courier New</option>
+                  </select>
+                </div>
+                <div class="ts-font-group">
+                  <div class="ts-font-label-row">
+                    <span class="ts-font-label" data-i18n="set.font_size">字体大小</span>
+                    <span id="ts-font-size-val" class="mono ts-font-val">14px</span>
+                  </div>
+                  <div class="ts-size-row">
+                    <button id="ts-font-dec" class="ts-step-btn" type="button">−</button>
+                    <input id="ts-font-size" type="range" min="10" max="24" step="1" value="14">
+                    <button id="ts-font-inc" class="ts-step-btn" type="button">+</button>
+                  </div>
+                </div>
+                <div class="ts-font-group">
+                  <div class="ts-font-label" data-i18n="set.term_fg">终端文字颜色</div>
+                  <div class="ts-fg-row">
+                    <input id="ts-term-fg" type="color" value="#c9d1d9" title="自定义终端文字颜色">
+                    <button id="ts-reset-fg" class="btn-tool" type="button" data-i18n="set.follow_theme">跟随主题</button>
+                  </div>
+                </div>
+                <div class="ts-font-group">
+                  <div class="ts-font-label" data-i18n="set.cursor_style">光标样式</div>
+                  <select id="ts-cursor-style" class="tool-select ts-full-ctrl">
+                    <option value="block">Block</option>
+                    <option value="bar">Bar</option>
+                    <option value="underline">Underline</option>
+                  </select>
+                  <label class="inline-check" style="margin-top:8px"><input id="ts-cursor-blink" type="checkbox" checked> <span data-i18n="set.cursor_blink">闪烁</span></label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Snippets 面板 -->
+            <div id="ts-panel-snippets" class="ts-panel" hidden>
+              <div class="ts-search-wrap">
+                <input id="ts-snippet-search" type="text" class="ts-search-input" data-i18n-placeholder="ts.search_snippets" placeholder="搜索命令片段...">
+                <button id="ts-snippet-add" class="ts-mini-add" type="button" data-i18n-title="qc.add_tip" title="新增快速命令">+</button>
+              </div>
+              <div id="ts-snippet-list" class="ts-scroll ts-item-list"></div>
+            </div>
+
+            <!-- History / Logs 面板 -->
+            <div id="ts-panel-history" class="ts-panel" hidden>
+              <div class="ts-panel-head-row">
+                <span class="ts-section-title" style="margin:0" data-i18n="nav.logs">Logs</span>
+                <button id="ts-history-refresh" class="btn-tool" type="button" data-i18n="logs.refresh">刷新</button>
+              </div>
+              <div id="ts-history-list" class="ts-scroll ts-item-list"></div>
+            </div>
+          </aside>
+        </div>
+      </div>
+
+      <!-- 3. SFTP 文件浏览页 -->
+      <div id="sftp-view" class="main-view">
+        <div class="page-inner">
+          <div class="page-header">
+            <h2 data-i18n="sftp.title">SFTP 文件浏览</h2>
+            <div class="page-actions">
+              <select id="sftp-host-select" class="tool-select"></select>
+              <button id="sftp-mkdir" class="btn-tool" data-i18n="sftp.mkdir">新建文件夹</button>
+              <button id="sftp-refresh" class="btn-primary-sm" data-i18n="sftp.refresh">刷新</button>
+            </div>
+          </div>
+          <div class="sftp-path-bar">
+            <button id="sftp-up" class="btn-tool">↑ 上级</button>
+            <button id="sftp-home" class="btn-tool">~</button>
+            <input id="sftp-path" type="text" value="/">
+            <button id="sftp-go" class="btn-primary-sm">前往</button>
+          </div>
+          <div id="sftp-status" class="toolbar-hint" style="margin-bottom:8px"></div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead><tr><th>名称</th><th style="width:100px">权限</th><th style="width:90px">大小</th><th style="width:150px">修改时间</th><th style="width:120px">操作</th></tr></thead>
+              <tbody id="sftp-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. Keychain 页 -->
+      <div id="keychain-view" class="main-view">
+        <div class="page-inner">
+          <div class="page-header">
+            <h2 data-i18n="kc.title">Keychain</h2>
+            <div class="page-actions">
+              <button id="btn-new-keychain" class="btn-primary-sm" data-i18n="kc.new">+ New credential</button>
+            </div>
+          </div>
+          <div id="keychain-grid" class="card-grid"></div>
+        </div>
+      </div>
+
+      <!-- 5. Port Forwarding 页 -->
+      <div id="forwarding-view" class="main-view">
+        <div class="page-inner">
+          <div class="page-header">
+            <h2 data-i18n="pf.title">Port Forwarding</h2>
+            <div class="page-actions">
+              <button id="btn-new-pf" class="btn-primary-sm" data-i18n="pf.new">+ New rule</button>
+            </div>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead><tr><th>名称</th><th>关联主机</th><th>规则</th><th style="width:90px">状态</th><th style="width:180px">操作</th></tr></thead>
+              <tbody id="pf-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 6. Snippets 页 -->
+      <div id="snippets-view" class="main-view">
+        <div class="page-inner">
+          <div class="page-header">
+            <h2 data-i18n="sn.title">Snippets</h2>
+            <div class="page-actions">
+              <button id="btn-new-snippet" class="btn-primary-sm" data-i18n="sn.new">+ New snippet</button>
+            </div>
+          </div>
+          <div id="snippets-grid" class="card-grid"></div>
+        </div>
+      </div>
+
+      <!-- 7. Known Hosts 页 -->
+      <div id="known-view" class="main-view">
+        <div class="page-inner">
+          <div class="page-header">
+            <h2 data-i18n="kh.title">Known Hosts</h2>
+            <div class="page-actions">
+              <input id="known-search" class="inline-search" type="text" data-i18n-placeholder="kh.search_ph" placeholder="搜索主机或指纹...">
+            </div>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead><tr><th style="width:220px">目标 (host:port)</th><th>SHA256 指纹</th><th style="width:160px">首次信任</th><th style="width:80px">操作</th></tr></thead>
+              <tbody id="known-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 8. Logs 页 -->
+      <div id="logs-view" class="main-view">
+        <div class="page-inner">
+          <div class="page-header">
+            <h2 data-i18n="logs.title">Logs</h2>
+            <div class="page-actions">
+              <button id="btn-logs-refresh" class="btn-tool" data-i18n="logs.refresh">刷新</button>
+              <button id="btn-logs-clear" class="btn-tool danger-text" data-i18n="logs.clear">清空</button>
+            </div>
+          </div>
+          <div class="data-table-wrap">
+            <table class="data-table">
+              <thead><tr><th style="width:155px">时间</th><th style="width:70px">级别</th><th style="width:210px">目标</th><th>消息</th></tr></thead>
+              <tbody id="logs-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 9. Settings 设置页 -->
+      <div id="settings-view" class="main-view">
+        <div class="page-inner settings-inner">
+          <div class="page-header">
+            <h2 data-i18n="set.title">Settings</h2>
+            <span class="toolbar-hint" data-i18n="set.subtitle">所有修改实时生效并自动保存</span>
+          </div>
+
+          <section class="settings-section">
+            <h3 data-i18n="set.lang_section">语言</h3>
+            <div class="settings-card">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label" data-i18n="set.lang_label">界面语言</div>
+                  <div class="setting-desc" data-i18n="set.lang_desc">实时切换软件显示语言（简体中文 / English）</div>
+                </div>
+                <div class="setting-ctrl">
+                  <select id="set-lang" class="tool-select">
+                    <option value="zh-CN">简体中文</option>
+                    <option value="en-US">English</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3 data-i18n="set.theme_section">主题配色</h3>
+            <div id="theme-grid" class="theme-grid"></div>
+          </section>
+
+          <section class="settings-section">
+            <h3>终端外观 <span class="section-meta">Terminal</span></h3>
+            <div class="settings-card">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label" data-i18n="set.local_shell">本地默认终端</div>
+                  <div class="setting-desc" data-i18n="set.local_shell_desc">点击工具栏 Terminal 按钮时启动的本地 Shell</div>
+                </div>
+                <div class="setting-ctrl">
+                  <select id="set-local-shell" class="tool-select">
+                    <option value="powershell">Windows PowerShell 5.1</option>
+                    <option value="cmd">CMD</option>
+                    <option value="pwsh">PowerShell 7 (pwsh)</option>
+                    <option value="wsl">WSL</option>
+                  </select>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label" data-i18n="set.font_size">字体大小</div>
+                  <div class="setting-desc" data-i18n="set.font_size_desc">实时调整所有终端窗口文字大小（也可使用 Ctrl+= / Ctrl+- / Ctrl+0）</div>
+                </div>
+                <div class="setting-ctrl">
+                  <input id="set-font-size" type="range" min="10" max="24" step="1" value="14">
+                  <span id="set-font-size-val" class="mono setting-val">14px</span>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">终端字体</div>
+                  <div class="setting-desc">推荐等宽编程字体</div>
+                </div>
+                <div class="setting-ctrl">
+                  <select id="set-font-family" class="tool-select">
+                    <option value="Cascadia Mono, &quot;SF Mono&quot;, Menlo, Consolas, &quot;Courier New&quot;, monospace">Cascadia Mono</option>
+                    <option value="&quot;SF Mono&quot;, Menlo, Monaco, Consolas, monospace">SF Mono / Menlo (macOS)</option>
+                    <option value="Consolas, &quot;Cascadia Mono&quot;, Menlo, &quot;Courier New&quot;, monospace">Consolas</option>
+                    <option value="&quot;JetBrains Mono&quot;, &quot;SF Mono&quot;, Menlo, &quot;Cascadia Mono&quot;, Consolas, monospace">JetBrains Mono</option>
+                    <option value="&quot;Fira Code&quot;, &quot;SF Mono&quot;, Menlo, &quot;Cascadia Mono&quot;, Consolas, monospace">Fira Code</option>
+                    <option value="&quot;Courier New&quot;, monospace">Courier New</option>
+                  </select>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">终端文字颜色</div>
+                  <div class="setting-desc">可独立覆盖当前主题的默认前景文字颜色</div>
+                </div>
+                <div class="setting-ctrl">
+                  <input id="set-term-fg" type="color" value="#c9d1d9" title="自定义终端文字颜色" style="width:32px;height:26px;padding:0;border:none;background:none;cursor:pointer">
+                  <button id="btn-reset-fg" class="btn-tool" data-i18n="set.follow_theme">跟随主题</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">光标样式</div>
+                  <div class="setting-desc">终端输入光标形状与闪烁</div>
+                </div>
+                <div class="setting-ctrl">
+                  <select id="set-cursor-style" class="tool-select">
+                    <option value="block">方块 (Block)</option>
+                    <option value="bar">竖线 (Bar)</option>
+                    <option value="underline">下划线 (Underline)</option>
+                  </select>
+                  <label class="inline-check"><input id="set-cursor-blink" type="checkbox" checked> 闪烁</label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">回滚缓冲区行数</div>
+                  <div class="setting-desc">终端最多保留的历史输出行数</div>
+                </div>
+                <div class="setting-ctrl">
+                  <input id="set-scrollback" type="number" min="500" max="50000" step="500" value="5000" class="tool-input-num">
+                </div>
+              </div>
+              <div class="term-preview" id="term-preview">[root@termix ~]# ls -la --color=auto
+drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
+-rw-r--r--  1 root root  2048 Dec 24 13:37 README.md</div>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <div class="section-head-row">
+              <h3 data-i18n="set.shortcuts_section">快捷键配置</h3>
+              <button id="btn-reset-shortcuts" class="btn-tool" data-i18n="set.reset_shortcuts">恢复全部默认</button>
+            </div>
+            <div class="data-table-wrap">
+              <table class="data-table">
+                <thead><tr><th>功能</th><th style="width:140px">分类</th><th style="width:200px">快捷键（点击录制）</th><th style="width:80px">操作</th></tr></thead>
+                <tbody id="shortcuts-tbody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- 主机表单弹窗 -->
+<div id="modal-overlay" hidden>
+  <div id="host-modal" class="modal-card">
+    <h3 id="modal-title">新建主机</h3>
+    <div class="form-grid">
+      <label>备注名<input id="f-label" type="text" placeholder="生产服务器"></label>
+      <label>分组<input id="f-group" type="text" list="group-datalist" placeholder="默认"><datalist id="group-datalist"></datalist></label>
+    </div>
+    <div class="form-grid">
+      <label class="span2">主机地址<input id="f-host" type="text" placeholder="192.168.1.10 或 hostname"></label>
+    </div>
+    <div class="form-grid">
+      <label>端口<input id="f-port" type="text" value="22"></label>
+      <label>用户名<input id="f-username" type="text" placeholder="root（留空默认 root）"></label>
+    </div>
+    <div class="auth-toggle">
+      <label class="auth-radio"><input type="radio" name="f-auth" value="password" checked>密码</label>
+      <label class="auth-radio"><input type="radio" name="f-auth" value="key">私钥</label>
+    </div>
+    <div id="f-password-row">
+      <label>密码<input id="f-password" type="password" placeholder="密码（凭据存本地 SQLite）"></label>
+    </div>
+    <div id="f-key-row" hidden>
+      <label>私钥路径<input id="f-keypath" type="text" placeholder="C:\Users\you\.ssh\id_ed25519"></label>
+    </div>
+    <div class="modal-actions">
+      <button id="modal-connect" class="btn-primary">连接</button>
+      <button id="modal-save" class="btn-outline">保存</button>
+      <button id="modal-cancel" class="btn-text">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 通用编辑弹窗（Keychain / Snippet / Port Forwarding / 文件预览） -->
+<div id="sub-modal-overlay" hidden>
+  <div id="sub-modal" class="modal-card">
+    <h3 id="sub-modal-title"></h3>
+    <div id="sub-modal-body"></div>
+    <div class="modal-actions">
+      <button id="sub-modal-ok" class="btn-primary">保存</button>
+      <button id="sub-modal-cancel" class="btn-text">取消</button>
+    </div>
+  </div>
+</div>
+
+<script src="vendor/xterm.min.js"></script>
+<script src="vendor/addon-fit.js"></script>
+<script src="i18n.js"></script>
+<script>
+  (function waitTauri() {
+    if (window.__TAURI__) {
+      const s = document.createElement('script');
+      s.src = 'main.js';
+      document.body.appendChild(s);
+    } else {
+      setTimeout(waitTauri, 50);
+    }
+  })();
+</script>
+</body>
+</html>

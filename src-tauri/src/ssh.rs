@@ -1,0 +1,322 @@
+use russh::client::{Config, Handle, Msg};
+use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::Channel;
+use serde::Deserialize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub type SharedDb = Arc<Mutex<rusqlite::Connection>>;
+
+/// 连接进度回调：`(stage, level, message)`。
+/// `stage`: `"tcp" | "kex" | "hostkey" | "auth" | "pty" | "done" | "error"`
+/// `level`: `"info" | "ok" | "warn" | "error"`
+pub type ProgressCb = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+fn emit_progress(cb: &Option<ProgressCb>, stage: &str, level: &str, msg: &str) {
+    if let Some(f) = cb {
+        f(stage, level, msg);
+    }
+}
+
+/// SSH 客户端 Handler。
+///
+/// M2 起启用 known_hosts 校验（TOFU 模式）：
+/// - 首次连接：自动信任并记录该服务器的公钥指纹；
+/// - 再次连接：指纹一致则放行；
+/// - 指纹变化：拒绝连接（防中间人），错误信息通过 `key_error` 带回。
+pub struct ClientHandler {
+    db: SharedDb,
+    target: String, // 'host:port'
+    key_error: Arc<Mutex<Option<String>>>,
+    progress: Option<ProgressCb>,
+}
+
+impl ClientHandler {
+    pub fn new(db: SharedDb, host: &str, port: u16, key_error: Arc<Mutex<Option<String>>>) -> Self {
+        Self::with_progress(db, host, port, key_error, None)
+    }
+
+    pub fn with_progress(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        key_error: Arc<Mutex<Option<String>>>,
+        progress: Option<ProgressCb>,
+    ) -> Self {
+        Self {
+            db,
+            target: format!("{host}:{port}"),
+            key_error,
+            progress,
+        }
+    }
+}
+
+fn fingerprint_of(key: &russh::keys::PublicKey) -> String {
+    key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+}
+
+impl russh::client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn check_server_key(&mut self, key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        let pk = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            _ => {
+                let msg = "服务器使用证书公钥，当前版本暂不支持校验".to_string();
+                emit_progress(&self.progress, "hostkey", "error", &msg);
+                *self.key_error.lock().unwrap() = Some(msg);
+                return Ok(false);
+            }
+        };
+        let fp = fingerprint_of(pk);
+        emit_progress(
+            &self.progress,
+            "hostkey",
+            "info",
+            &format!("正在校验服务器公钥指纹 {fp} …"),
+        );
+
+        let known = {
+            let conn = match self.db.lock() {
+                Ok(c) => c,
+                Err(_) => {
+                    let msg = "内部错误：数据库被锁定".to_string();
+                    emit_progress(&self.progress, "hostkey", "error", &msg);
+                    *self.key_error.lock().unwrap() = Some(msg);
+                    return Ok(false);
+                }
+            };
+            crate::db::known_fingerprint(&conn, &self.target)
+        };
+        match known {
+            Ok(Some(existing)) if existing == fp => {
+                emit_progress(
+                    &self.progress,
+                    "hostkey",
+                    "ok",
+                    &format!("主机指纹校验通过 ({fp})"),
+                );
+                Ok(true) // 与上次一致，放行
+            }
+            Ok(Some(existing)) => {
+                // 指纹变化：可能是重装系统，也可能是中间人攻击，一律拒绝
+                let msg = format!(
+                    "⚠ 服务器公钥指纹发生变化，已拒绝连接（防中间人）。\n原指纹 {existing}\n新指纹 {fp}\n如确认服务器确实换过密钥，请删除 known_hosts 后重连。"
+                );
+                emit_progress(&self.progress, "hostkey", "error", &msg);
+                *self.key_error.lock().unwrap() = Some(msg);
+                Ok(false)
+            }
+            Ok(None) => {
+                // 首次连接：TOFU 记录
+                let recorded = self
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|c| crate::db::record_fingerprint(&c, &self.target, &fp).ok());
+                if recorded.is_none() {
+                    let msg = format!("记录服务器公钥指纹失败（{fp}），已拒绝连接");
+                    emit_progress(&self.progress, "hostkey", "error", &msg);
+                    *self.key_error.lock().unwrap() = Some(msg);
+                    return Ok(false);
+                }
+                emit_progress(
+                    &self.progress,
+                    "hostkey",
+                    "ok",
+                    &format!("首次连接（TOFU），已信任并记录指纹 {fp}"),
+                );
+                Ok(true)
+            }
+            Err(e) => {
+                let msg = format!("校验服务器公钥时出错: {e}");
+                emit_progress(&self.progress, "hostkey", "error", &msg);
+                *self.key_error.lock().unwrap() = Some(msg);
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// 前端传入的认证方式（serde 内部标签枚举）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Auth {
+    Password { password: String },
+    Key { key_path: String, passphrase: Option<String> },
+}
+
+/// 前端 → Rust 的通道指令（写入数据 / 调整窗口）。
+#[derive(Debug, Clone)]
+pub enum SessionMsg {
+    Write(Vec<u8>),
+    Resize { cols: u32, rows: u32 },
+}
+
+pub struct SshSession {
+    #[allow(dead_code)]
+    pub handle: Handle<ClientHandler>,
+    pub channel: Option<Channel<Msg>>,
+}
+
+impl SshSession {
+    /// 建立并认证 SSH Handle（不打开 PTY shell），供终端 / 端口转发 / 文件浏览共用。
+    pub async fn connect_raw(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+    ) -> Result<Handle<ClientHandler>, String> {
+        Self::connect_raw_with_progress(db, host, port, username, auth, None).await
+    }
+
+    /// 带实时进度回调的 `connect_raw`。
+    pub async fn connect_raw_with_progress(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+    ) -> Result<Handle<ClientHandler>, String> {
+        let t0 = std::time::Instant::now();
+        let config = Config {
+            inactivity_timeout: Some(Duration::from_secs(600)),
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 3,
+            nodelay: true,
+            ..Config::default()
+        };
+        let key_error = Arc::new(Mutex::new(None));
+        let handler = ClientHandler::with_progress(db.clone(), host, port, key_error.clone(), progress.clone());
+
+        // 显式使用 TCP_NODELAY + 10s 连接超时，避免 IPv6/Nagle/死地址拖慢握手
+        let addr = format!("{host}:{port}");
+        emit_progress(&progress, "tcp", "info", &format!("正在建立 TCP 连接到 {addr} …"));
+        let stream = match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("TCP 连接 {addr} 失败: {e}")),
+            Err(_) => return Err(format!("TCP 连接 {addr} 超时（10s）")),
+        };
+        let _ = stream.set_nodelay(true);
+        let peer = stream.peer_addr().map(|p| p.to_string()).unwrap_or_else(|_| addr.clone());
+        let t_tcp = t0.elapsed().as_millis();
+        emit_progress(&progress, "tcp", "ok", &format!("TCP 已连接 {peer} ({t_tcp}ms)"));
+
+        emit_progress(&progress, "kex", "info", "正在进行 SSH 协议握手与密钥协商…");
+        let mut handle = match tokio::time::timeout(
+            Duration::from_secs(15),
+            russh::client::connect_stream(Arc::new(config), stream, handler),
+        )
+        .await
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => {
+                if let Some(msg) = key_error.lock().unwrap().take() {
+                    return Err(msg);
+                }
+                return Err(format!("SSH 握手失败: {e}"));
+            }
+            Err(_) => return Err("SSH 握手超时（15s）".to_string()),
+        };
+        let t_kex = t0.elapsed().as_millis() - t_tcp;
+        emit_progress(&progress, "kex", "ok", &format!("SSH 握手完成 ({t_kex}ms)"));
+
+        let auth_result = match auth {
+            Auth::Password { password } => {
+                emit_progress(&progress, "auth", "info", &format!("正在使用密码认证（用户: {username}）…"));
+                handle.authenticate_password(username, password).await
+            }
+            Auth::Key { key_path, passphrase } => {
+                emit_progress(&progress, "auth", "info", &format!("正在读取私钥 {key_path} …"));
+                let contents = std::fs::read(key_path)
+                    .map_err(|e| format!("读取私钥失败: {e}"))?;
+                let text = std::str::from_utf8(&contents)
+                    .map_err(|_| "私钥文件不是有效的 UTF-8 文本".to_string())?;
+                let mut key: PrivateKey = text
+                    .parse()
+                    .map_err(|e| format!("解析私钥失败: {e}"))?;
+                if key.is_encrypted() {
+                    emit_progress(&progress, "auth", "info", "检测到加密私钥，正在解密…");
+                    let passphrase = passphrase.clone().unwrap_or_default();
+                    key = key
+                        .decrypt(passphrase.as_bytes())
+                        .map_err(|e| format!("私钥解密失败: {e}"))?;
+                }
+                emit_progress(&progress, "auth", "info", &format!("正在使用公钥认证（用户: {username}）…"));
+                let key = PrivateKeyWithHashAlg::new(
+                    Arc::new(key),
+                    Some(russh::keys::HashAlg::Sha256),
+                );
+                handle.authenticate_publickey(username, key).await
+            }
+        }
+        .map_err(|e| format!("认证过程失败: {e}"))?;
+
+        if !auth_result.success() {
+            return Err("认证被服务器拒绝（用户名或凭据错误）".to_string());
+        }
+        let t_auth = t0.elapsed().as_millis() - t_tcp - t_kex;
+        let timing = format!("耗时明细: TCP {t_tcp}ms · KEX {t_kex}ms · Auth {t_auth}ms");
+        emit_progress(&progress, "auth", "ok", &format!("身份认证成功 ({t_auth}ms)"));
+        if let Ok(conn) = db.lock() {
+            crate::db::add_log(
+                &conn,
+                "info",
+                &format!("{username}@{host}:{port}"),
+                &timing,
+            );
+        }
+
+        Ok(handle)
+    }
+
+    /// TCP 连接 → SSH 握手（含 known_hosts 校验）→ 认证 → 打开 PTY shell 通道。
+    pub async fn connect(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+    ) -> Result<Self, String> {
+        Self::connect_with_progress(db, host, port, username, auth, None).await
+    }
+
+    /// 带实时进度回调的 `connect`。
+    pub async fn connect_with_progress(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+    ) -> Result<Self, String> {
+        let handle = Self::connect_raw_with_progress(db, host, port, username, auth, progress.clone()).await?;
+
+        emit_progress(&progress, "pty", "info", "正在打开 SSH 会话通道…");
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开会话通道失败: {e}"))?;
+        emit_progress(&progress, "pty", "info", "正在请求 PTY (xterm-256color) …");
+        channel
+            .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+            .await
+            .map_err(|e| format!("请求 PTY 失败: {e}"))?;
+        emit_progress(&progress, "pty", "info", "正在启动交互式 shell …");
+        channel
+            .request_shell(true)
+            .await
+            .map_err(|e| format!("请求 shell 失败: {e}"))?;
+        emit_progress(&progress, "done", "ok", "终端会话已建立，正在进入交互界面");
+
+        Ok(Self { handle, channel: Some(channel) })
+    }
+}
