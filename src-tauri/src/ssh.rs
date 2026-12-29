@@ -160,11 +160,45 @@ impl russh::client::Handler for ClientHandler {
 }
 
 /// 前端传入的认证方式（serde 内部标签枚举）。
-#[derive(Debug, Clone, Deserialize)]
+/// 手写 `Debug` 脱敏凭据，并在 `Drop` 时 volatile 清零内存中的密码/口令。
+#[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Auth {
     Password { password: String },
     Key { key_path: String, passphrase: Option<String> },
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Auth::Password { .. } => f.debug_struct("Auth::Password").field("password", &"****").finish(),
+            Auth::Key { key_path, passphrase } => f
+                .debug_struct("Auth::Key")
+                .field("key_path", key_path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "****"))
+                .finish(),
+        }
+    }
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: 通过 volatile 写入清零底层 UTF-8 字节缓冲区，避免编译器优化消除。
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    s.clear();
+}
+
+impl Drop for Auth {
+    fn drop(&mut self) {
+        match self {
+            Auth::Password { password } => zeroize_string(password),
+            Auth::Key { passphrase: Some(p), .. } => zeroize_string(p),
+            Auth::Key { passphrase: None, .. } => {}
+        }
+    }
 }
 
 /// 前端 → Rust 的通道指令（写入数据 / 调整窗口）。
@@ -364,5 +398,18 @@ mod tests {
             expand_tilde("/abs/path/id_ed25519"),
             std::path::PathBuf::from("/abs/path/id_ed25519")
         );
+    }
+
+    #[test]
+    fn auth_debug_redacts_secrets() {
+        let a = Auth::Password { password: "super_secret_pw".into() };
+        let dbg = format!("{a:?}");
+        assert!(!dbg.contains("super_secret_pw"));
+        assert!(dbg.contains("****"));
+
+        let k = Auth::Key { key_path: "/k".into(), passphrase: Some("key_pass_99".into()) };
+        let kdbg = format!("{k:?}");
+        assert!(!kdbg.contains("key_pass_99"));
+        assert!(kdbg.contains("****"));
     }
 }

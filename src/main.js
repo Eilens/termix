@@ -742,6 +742,8 @@ function showSessionTabMenu(e, id) {
 function destroySessionDom(id) {
   const s = sessions.get(id);
   if (!s) return;
+  try { s.unlistenData?.(); } catch (e) {}
+  try { s.unlistenClosed?.(); } catch (e) {}
   s.term.dispose();
   s.holder.remove();
   s.tabEl.remove();
@@ -1012,8 +1014,8 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
       invoke('ssh_resize', { id, cols, rows });
     });
 
-    await listen(`ssh-data-${id}`, ev => sess.term.write(fromBase64(ev.payload)));
-    await listen(`ssh-closed-${id}`, () => {
+    sess.unlistenData = await listen(`ssh-data-${id}`, ev => sess.term.write(fromBase64(ev.payload)));
+    sess.unlistenClosed = await listen(`ssh-closed-${id}`, () => {
       destroySessionDom(id);
       refreshHosts();
       if (sessions.size === 0) {
@@ -1024,6 +1026,8 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
         activateSession([...sessions.keys()][sessions.size - 1]);
       }
     });
+    // 监听就绪后再通知后端开始推流，彻底消除首屏 MOTD/提示符丢失竞态
+    invoke('ssh_attach', { id }).catch(() => {});
 
     sess.tabEl.addEventListener('click', e => {
       if (e.target.classList.contains('tab-close')) closeSession(id);
@@ -2001,7 +2005,7 @@ async function sftpLoadDir(dir) {
   const tbody = $('sftp-tbody');
   tbody.innerHTML = '';
   try {
-    const cmd = `LC_ALL=C ls -la --color=never -p ${shQuote(target)}`;
+    const cmd = `LC_ALL=C ls -la -p ${shQuote(target)}`;
     const out = await invoke('ssh_exec_once', { hostId, command: cmd });
     const lines = out.split(/\r?\n/).filter(l => l && !l.startsWith('total '));
     const entries = [];

@@ -108,6 +108,22 @@ pub fn encode_hex_header(frame_type: u8, flags: [u8; 4]) -> Vec<u8> {
     buf
 }
 
+/// 计算 5 字节 ZMODEM 帧头的 CRC-32（与 `crc32_finish` 同多项式）。
+pub fn crc32_header(payload: &[u8; 5]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in payload {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if crc & 1 != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
 fn crc16_finish_header(payload: &[u8; 5]) -> u16 {
     let mut crc = 0u16;
     for &b in payload {
@@ -363,6 +379,12 @@ pub async fn read_header(
                         let lv = hex_val(lo).ok_or_else(|| "非法 HEX 帧头".to_string())?;
                         *slot = (hv << 4) | lv;
                     }
+                    let payload = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]];
+                    let got = u16::from_be_bytes([bytes[5], bytes[6]]);
+                    let expect = crc16_finish_header(&payload);
+                    if got != expect {
+                        return Err(format!("ZHEX 帧头 CRC16 校验失败 (got {got:#x}, expect {expect:#x})"));
+                    }
                     return Ok(Header {
                         frame_type: bytes[0],
                         flags: [bytes[1], bytes[2], bytes[3], bytes[4]],
@@ -377,6 +399,12 @@ pub async fn read_header(
                             Err(_) => return Err("意外的 ZBIN 帧结束符".to_string()),
                         }
                     }
+                    let payload = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]];
+                    let got = u16::from_be_bytes([bytes[5], bytes[6]]);
+                    let expect = crc16_finish_header(&payload);
+                    if got != expect {
+                        return Err(format!("ZBIN 帧头 CRC16 校验失败 (got {got:#x}, expect {expect:#x})"));
+                    }
                     return Ok(Header {
                         frame_type: bytes[0],
                         flags: [bytes[1], bytes[2], bytes[3], bytes[4]],
@@ -390,6 +418,12 @@ pub async fn read_header(
                             Ok(v) => *slot = v,
                             Err(_) => return Err("意外的 ZBIN32 帧结束符".to_string()),
                         }
+                    }
+                    let payload = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]];
+                    let got = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+                    let expect = crc32_header(&payload);
+                    if got != expect {
+                        return Err(format!("ZBIN32 帧头 CRC32 校验失败 (got {got:#x}, expect {expect:#x})"));
                     }
                     return Ok(Header {
                         frame_type: bytes[0],

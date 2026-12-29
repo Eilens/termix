@@ -23,6 +23,10 @@ struct DbState(ssh::SharedDb);
 #[derive(Clone)]
 struct SessionStore(Arc<TokioMutex<HashMap<String, mpsc::Sender<ssh::SessionMsg>>>>);
 
+/// 会话就绪信号：避免前端还未挂上 `ssh-data-{id}` 监听时后端就发出了首屏 MOTD/提示符。
+#[derive(Clone)]
+struct SessionReadyStore(Arc<TokioMutex<HashMap<String, Arc<tokio::sync::Notify>>>>);
+
 /// 运行中的端口转发任务：rule_id → JoinHandle。
 #[derive(Clone)]
 struct PfStore(Arc<TokioMutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>);
@@ -111,6 +115,7 @@ fn db_delete_secret(db: &DbState, host_id: i64) {
 async fn connect_core(
     app: AppHandle,
     state: State<'_, SessionStore>,
+    ready_state: State<'_, SessionReadyStore>,
     state_zmodem: State<'_, ZmodemUploadStore>,
     db: ssh::SharedDb,
     host: String,
@@ -155,21 +160,30 @@ async fn connect_core(
     let id_for_return = id.clone();
 
     let (tx, mut rx) = mpsc::channel::<ssh::SessionMsg>(128);
+    let ready = Arc::new(tokio::sync::Notify::new());
 
     {
         let mut map = state.0.lock().await;
         map.insert(id.clone(), tx);
     }
+    {
+        let mut rmap = ready_state.0.lock().await;
+        rmap.insert(id.clone(), ready.clone());
+    }
 
     // 单任务持有 handle + channel：
+    //   - 等待前端 `ssh_attach(id)` 就绪（最长 800ms 兜底；notify_one 保留 permit 防止提前唤醒丢信号）
     //   - channel.wait() 读取输出并以 base64 事件推给前端
     //   - 同时检测 lrzsz (sz / rz) ZMODEM 协议头并自动处理文件传输
     //   - rx 接收前端写入 / resize 指令
     //   - handle 在任务结束时 drop，连接随之关闭
     let z_store = state_zmodem.inner().clone();
+    let ready_store_c = ready_state.inner().clone();
     tauri::async_runtime::spawn(async move {
         let sid = id.clone();
         let app = app.clone();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(800), ready.notified()).await;
+        ready_store_c.0.lock().await.remove(&sid);
         let mut detector = zmodem::Detector::default();
         loop {
             tokio::select! {
@@ -233,6 +247,7 @@ async fn ssh_connect(
     conn_id: Option<String>,
     app: AppHandle,
     session_state: State<'_, SessionStore>,
+    ready_state: State<'_, SessionReadyStore>,
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
 ) -> Result<String, String> {
@@ -247,6 +262,7 @@ async fn ssh_connect(
     let session_id = connect_core(
         app,
         session_state,
+        ready_state,
         zmodem_state,
         db_state.0.clone(),
         host.clone(),
@@ -313,6 +329,7 @@ async fn bastion_connect_pending(
     app: AppHandle,
     pending: State<'_, PendingLaunch>,
     session_state: State<'_, SessionStore>,
+    ready_state: State<'_, SessionReadyStore>,
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
 ) -> Result<String, String> {
@@ -362,6 +379,7 @@ async fn bastion_connect_pending(
     connect_core(
         app,
         session_state,
+        ready_state,
         zmodem_state,
         db_state.0.clone(),
         host,
@@ -381,6 +399,7 @@ async fn ssh_connect_saved(
     conn_id: Option<String>,
     app: AppHandle,
     session_state: State<'_, SessionStore>,
+    ready_state: State<'_, SessionReadyStore>,
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
 ) -> Result<String, String> {
@@ -389,6 +408,7 @@ async fn ssh_connect_saved(
     connect_core(
         app,
         session_state,
+        ready_state,
         zmodem_state,
         db_state.0.clone(),
         record.hostname,
@@ -399,6 +419,15 @@ async fn ssh_connect_saved(
         conn_id,
     )
     .await
+}
+
+/// 前端完成 `ssh-data-{id}` / `ssh-closed-{id}` 监听器挂载后通知后端开始推流。
+#[tauri::command]
+async fn ssh_attach(id: String, ready_state: State<'_, SessionReadyStore>) -> Result<(), String> {
+    if let Some(notify) = ready_state.0.lock().await.remove(&id) {
+        notify.notify_one();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -414,8 +443,9 @@ async fn ssh_write(id: String, data: String, state: State<'_, SessionStore>) -> 
         .get(&id)
         .ok_or_else(|| format!("会话 {id} 不存在"))?
         .clone();
-    tx.try_send(ssh::SessionMsg::Write(data))
-        .map_err(|_| "会话写入队列已满或已关闭".to_string())
+    tx.send(ssh::SessionMsg::Write(data))
+        .await
+        .map_err(|_| "会话已关闭".to_string())
 }
 
 #[tauri::command]
@@ -432,13 +462,24 @@ async fn ssh_resize(
         .get(&id)
         .ok_or_else(|| format!("会话 {id} 不存在"))?
         .clone();
-    tx.try_send(ssh::SessionMsg::Resize { cols, rows })
+    tx.send(ssh::SessionMsg::Resize { cols, rows })
+        .await
         .map_err(|_| "会话已关闭".to_string())
 }
 
 #[tauri::command]
-async fn ssh_disconnect(id: String, app: AppHandle, state: State<'_, SessionStore>) -> Result<(), String> {
+async fn ssh_disconnect(
+    id: String,
+    app: AppHandle,
+    state: State<'_, SessionStore>,
+    ready_state: State<'_, SessionReadyStore>,
+    zmodem_state: State<'_, ZmodemUploadStore>,
+) -> Result<(), String> {
     state.0.lock().await.remove(&id);
+    ready_state.0.lock().await.remove(&id);
+    if let Some(tx) = zmodem_state.0.lock().await.remove(&id) {
+        let _ = tx.send(None);
+    }
     // 事件由读写任务在退出前发出；这里兜底通知一次
     let _ = app.emit(format!("ssh-closed-{id}").as_str(), ());
     Ok(())
@@ -881,7 +922,30 @@ async fn handle_zmodem_download(
     let zrinit = zmodem::encode_hex_header(zmodem::ZRINIT, zrinit_flags);
     channel.data_bytes(zrinit.clone()).await.map_err(|e| format!("发送 ZRINIT 失败: {e}"))?;
 
-    let mut current_file: Option<(std::path::PathBuf, String, std::fs::File, u64, u64, std::time::Instant, std::time::Instant)> = None;
+    const MAX_DOWNLOAD_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+    struct PartialFileGuard {
+        path: Option<std::path::PathBuf>,
+        file: Option<std::fs::File>,
+    }
+    impl PartialFileGuard {
+        fn new(path: std::path::PathBuf, file: std::fs::File) -> Self {
+            Self { path: Some(path), file: Some(file) }
+        }
+        fn commit(mut self) -> std::path::PathBuf {
+            self.file.take();
+            self.path.take().unwrap()
+        }
+    }
+    impl Drop for PartialFileGuard {
+        fn drop(&mut self) {
+            self.file.take();
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let mut current_file: Option<(PartialFileGuard, String, u64, u64, std::time::Instant, std::time::Instant)> = None;
 
     loop {
         let hdr = zmodem::read_header(&mut reader, channel).await?;
@@ -894,6 +958,10 @@ async fn handle_zmodem_download(
             zmodem::ZFILE => {
                 let (info, _) = zmodem::read_subpacket(&mut reader, channel, hdr.is_crc32).await?;
                 let (raw_name, total_size) = zmodem::parse_zfile_info(&info);
+                if total_size > MAX_DOWNLOAD_FILE_BYTES {
+                    let _ = channel.data_bytes(zmodem::abort_seq()).await;
+                    return Err("文件大小超过 4 GiB 安全上限，已中止下载".to_string());
+                }
                 let path = zmodem::unique_download_path(&dl_dir, &raw_name);
                 let file = std::fs::File::create(&path)
                     .map_err(|e| format!("创建下载文件失败: {e}"))?;
@@ -904,7 +972,7 @@ async fn handle_zmodem_download(
                         "done": 0, "total": total_size, "pct": 0, "speed": 0
                     }),
                 );
-                current_file = Some((path, raw_name, file, 0, total_size, std::time::Instant::now(), std::time::Instant::now()));
+                current_file = Some((PartialFileGuard::new(path, file), raw_name, 0, total_size, std::time::Instant::now(), std::time::Instant::now()));
                 let zrpos = zmodem::encode_hex_header(zmodem::ZRPOS, zmodem::u32_to_flags(0));
                 channel.data_bytes(zrpos).await.map_err(|e| format!("发送 ZRPOS 失败: {e}"))?;
             }
@@ -912,10 +980,17 @@ async fn handle_zmodem_download(
                 let mut offset = zmodem::flags_to_u32(hdr.flags) as u64;
                 loop {
                     let (chunk, frameend) = zmodem::read_subpacket(&mut reader, channel, hdr.is_crc32).await?;
-                    if let Some((_, ref name, ref mut f, ref mut written, total_size, started, ref mut last_emit)) = current_file {
+                    if let Some((ref mut guard, ref name, ref mut written, total_size, started, ref mut last_emit)) = current_file {
+                        let next_off = offset.saturating_add(chunk.len() as u64);
+                        if next_off > MAX_DOWNLOAD_FILE_BYTES {
+                            let _ = channel.data_bytes(zmodem::abort_seq()).await;
+                            return Err("接收数据超过 4 GiB 安全上限，已中止下载并清理临时文件".to_string());
+                        }
                         use std::io::Write;
-                        f.write_all(&chunk).map_err(|e| format!("写入文件失败: {e}"))?;
-                        offset += chunk.len() as u64;
+                        if let Some(ref mut f) = guard.file {
+                            f.write_all(&chunk).map_err(|e| format!("写入文件失败: {e}"))?;
+                        }
+                        offset = next_off;
                         *written = offset;
                         if last_emit.elapsed().as_millis() >= 100 {
                             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -949,8 +1024,8 @@ async fn handle_zmodem_download(
                 }
             }
             zmodem::ZEOF => {
-                if let Some((path, name, file, size, _total, started, _)) = current_file.take() {
-                    drop(file);
+                if let Some((guard, name, size, _total, started, _)) = current_file.take() {
+                    let path = guard.commit();
                     let elapsed = started.elapsed().as_secs_f64().max(0.001);
                     let speed = (size as f64 / elapsed) as u64;
                     let _ = app.emit(
@@ -996,11 +1071,13 @@ async fn handle_zmodem_upload(
     z_store.0.lock().await.insert(sid.to_string(), tx);
     let _ = app.emit("zmodem-request-upload", serde_json::json!({ "sid": sid }));
 
-    let picked = tokio::time::timeout(std::time::Duration::from_secs(120), rx)
+    let picked_res = tokio::time::timeout(std::time::Duration::from_secs(120), rx)
         .await
         .map_err(|_| "选择上传文件超时".to_string())
-        .and_then(|r| r.map_err(|_| "上传选择通道已取消".to_string()))?;
+        .and_then(|r| r.map_err(|_| "上传选择通道已取消".to_string()));
+    // 无论成功、取消还是超时，都必须清理 ZmodemUploadStore，防止泄漏
     z_store.0.lock().await.remove(sid);
+    let picked = picked_res?;
 
     let (filename, data) = match picked {
         Some(pair) => pair,
@@ -1471,10 +1548,22 @@ fn host_save(
 }
 
 #[tauri::command]
-fn host_delete(id: i64, state: State<'_, DbState>) -> Result<(), String> {
-    {
+async fn host_delete(
+    id: i64,
+    state: State<'_, DbState>,
+    pf_store: State<'_, PfStore>,
+) -> Result<(), String> {
+    let deleted_pf_ids = {
         let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
-        db::delete_host(&conn, id)?;
+        db::delete_host(&conn, id)?
+    };
+    if !deleted_pf_ids.is_empty() {
+        let mut map = pf_store.0.lock().await;
+        for pf_id in deleted_pf_ids {
+            if let Some(handle) = map.remove(&pf_id) {
+                handle.abort();
+            }
+        }
     }
     db_delete_secret(&state, id);
     Ok(())
@@ -1848,6 +1937,7 @@ pub fn run() {
         })
         .manage(PendingLaunch(Mutex::new(pending_launch)))
         .manage(SessionStore(Arc::new(TokioMutex::new(HashMap::new()))))
+        .manage(SessionReadyStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(PfStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(ZmodemUploadStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .invoke_handler(tauri::generate_handler![
@@ -1861,6 +1951,7 @@ pub fn run() {
             bastion_connect_pending,
             ssh_connect,
             ssh_connect_saved,
+            ssh_attach,
             ssh_write,
             ssh_resize,
             ssh_disconnect,

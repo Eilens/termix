@@ -248,10 +248,22 @@ pub fn save_host(conn: &Connection, input: &HostInput) -> Result<i64, String> {
     Ok(id)
 }
 
-pub fn delete_host(conn: &Connection, id: i64) -> Result<(), String> {
+/// 删除主机并级联清理其关联的端口转发规则，返回被删除的转发规则 ID 列表。
+pub fn delete_host(conn: &Connection, id: i64) -> Result<Vec<i64>, String> {
+    let pf_ids: Vec<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM port_forwards WHERE host_id = ?1")
+            .map_err(|e| format!("查询关联端口转发失败: {e}"))?;
+        let rows = stmt
+            .query_map(params![id], |row| row.get::<_, i64>(0))
+            .map_err(|e| format!("查询关联端口转发失败: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取关联端口转发失败: {e}"))?
+    };
+    let _ = conn.execute("DELETE FROM port_forwards WHERE host_id = ?1", params![id]);
     conn.execute("DELETE FROM hosts WHERE id = ?1", params![id])
         .map_err(|e| format!("删除主机失败: {e}"))?;
-    Ok(())
+    Ok(pf_ids)
 }
 
 /// 查询已记录的服务器公钥指纹。
