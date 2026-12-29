@@ -730,13 +730,44 @@ pub fn redact_args(args: &[String]) -> String {
     out.join(" ")
 }
 
-/// 日志脱敏：对任意文本中的 `ssh://user:pass@host`、`password=...`、`token=...`、`ticket=...`、`secret=...` 脱敏。
+/// 日志脱敏：对任意文本中的 `ssh://user:pass@host`、`password=...`、`token=...`、`access_token=...`、`Bearer ...`、`-pw ...` 等脱敏。
 pub fn redact_log_text(text: &str) -> String {
     let mut s = redact_ssh_urls(text);
-    for key in ["password=", "passwd=", "token=", "ticket=", "secret=", "pwd="] {
+    for key in [
+        "password=",
+        "passwd=",
+        "token=",
+        "access_token=",
+        "ticket=",
+        "secret=",
+        "api_key=",
+        "apikey=",
+        "auth=",
+        "pwd=",
+    ] {
         s = redact_kv_pair(&s, key);
     }
+    for prefix in ["bearer ", "-pw "] {
+        s = redact_space_value(&s, prefix);
+    }
     s
+}
+
+fn redact_space_value(text: &str, prefix_lower: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.to_ascii_lowercase().find(prefix_lower) {
+        let end = pos + prefix_lower.len();
+        result.push_str(&rest[..end]);
+        let after = &rest[end..];
+        let val_end = after
+            .find(|c: char| c.is_ascii_whitespace() || c == '&' || c == ';' || c == ',' || c == '"' || c == '\'')
+            .unwrap_or(after.len());
+        result.push_str("****");
+        rest = &after[val_end..];
+    }
+    result.push_str(rest);
+    result
 }
 
 fn redact_ssh_urls(text: &str) -> String {
@@ -961,6 +992,10 @@ mod tests {
         assert!(!redacted.contains("abcdef"));
         assert!(!redacted.contains("xyz"));
         assert!(redacted.contains("ssh://u:****@10.0.0.1:22"));
+        let extra = redact_log_text("termix -pw myPass! access_token=tok123 Bearer eyJhbGciOi");
+        assert!(!extra.contains("myPass!"));
+        assert!(!extra.contains("tok123"));
+        assert!(!extra.contains("eyJhbGciOi"));
         assert!(redacted.contains("token=****"));
         assert!(redacted.contains("ticket=****"));
     }

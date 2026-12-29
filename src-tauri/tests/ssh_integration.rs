@@ -353,21 +353,27 @@ fn test_hostbook_crud() {
     let _ = std::fs::remove_file(&db_path);
 }
 
-/// 6. keyring 凭据写入/读取/删除（测试条目，用后删除）。
+/// 6. 本地 SQLite secrets 凭据写入/读取/删除（测试数据库，用后删除）。
 #[test]
-fn test_keyring_roundtrip() {
-    let account = format!("host-test-{}", std::process::id());
-    let entry = keyring::Entry::new("TermiusLite-Test", &account).unwrap();
+fn test_db_secret_roundtrip() {
+    let db_path = std::env::temp_dir().join(format!(
+        "termix-secret-{}-{:?}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let conn = termix_lib::db::init(&db_path).unwrap();
 
-    entry.set_password("s3cret-value").unwrap();
-    assert_eq!(entry.get_password().unwrap(), "s3cret-value");
-    println!("[OK] keyring 写入并读回凭据");
+    termix_lib::db::set_secret(&conn, 42, "s3cret-value").unwrap();
+    assert_eq!(termix_lib::db::get_secret(&conn, 42).unwrap().as_deref(), Some("s3cret-value"));
+    println!("[OK] SQLite 写入并读回凭据");
 
-    entry.delete_credential().unwrap();
-    match entry.get_password() {
-        Err(keyring::Error::NoEntry) => {
-            println!("[OK] keyring 删除凭据后查无此项");
-        }
-        other => panic!("删除后不应还能读取: {other:?}"),
-    }
+    termix_lib::db::delete_secret(&conn, 42);
+    assert!(termix_lib::db::get_secret(&conn, 42).unwrap().is_none());
+    println!("[OK] SQLite 删除凭据后查无此项");
+
+    drop(conn);
+    let _ = std::fs::remove_file(&db_path);
 }

@@ -223,7 +223,7 @@ async fn connect_core(
     Ok(id_for_return)
 }
 
-/// 快速连接：参数直接来自表单。成功后自动记住主机（凭据仅存系统钥匙串）。
+/// 快速连接：参数直接来自表单。仅在连接并认证成功后才自动记住主机与凭据。
 #[tauri::command]
 async fn ssh_connect(
     host: String,
@@ -236,7 +236,6 @@ async fn ssh_connect(
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
 ) -> Result<String, String> {
-    // 连接成功后：同 地址+端口+用户名 的主机只 touch；否则自动入簿
     let existing_id = {
         let conn = db_state
             .0
@@ -245,48 +244,56 @@ async fn ssh_connect(
         db::find_host(&conn, &host, port, &username)
     }?;
 
-    let host_id = match existing_id {
-        Some(id) => Some(id),
-        None => {
-            let (auth_type, key_path, secret) = match &auth {
-                Auth::Password { password } => (
-                    "password".to_string(),
-                    None,
-                    if password.is_empty() { None } else { Some(password.clone()) },
-                ),
-                Auth::Key { key_path, .. } => {
-                    ("key".to_string(), Some(key_path.clone()), None)
-                }
-            };
-            let input = db::HostInput {
-                id: None,
-                label: format!("{username}@{host}"),
-                group_name: "默认".to_string(),
-                hostname: host.clone(),
-                port,
-                username: username.clone(),
-                auth_type,
-                key_path,
-                secret,
-            };
-            let id = {
-                let conn = db_state
-                    .0
-                    .lock()
-                    .map_err(|_| "数据库被锁定".to_string())?;
-                db::save_host(&conn, &input)?
-            };
-            // 凭据写入钥匙串（密码认证且表单填了密码时）
-            if let Auth::Password { password } = &auth {
-                if !password.is_empty() {
-                    db_set_secret(&db_state, id, password)?;
+    let session_id = connect_core(
+        app,
+        session_state,
+        zmodem_state,
+        db_state.0.clone(),
+        host.clone(),
+        port,
+        username.clone(),
+        auth.clone(),
+        existing_id,
+        conn_id,
+    )
+    .await?;
+
+    // 连接与认证成功后，再将新主机与凭据入簿（避免输错密码或地址也落盘）
+    if existing_id.is_none() {
+        let (auth_type, key_path, secret) = match &auth {
+            Auth::Password { password } => (
+                "password".to_string(),
+                None,
+                if password.is_empty() { None } else { Some(password.clone()) },
+            ),
+            Auth::Key { key_path, .. } => {
+                ("key".to_string(), Some(key_path.clone()), None)
+            }
+        };
+        let input = db::HostInput {
+            id: None,
+            label: format!("{username}@{host}"),
+            group_name: "默认".to_string(),
+            hostname: host,
+            port,
+            username,
+            auth_type,
+            key_path,
+            secret,
+        };
+        if let Ok(conn) = db_state.0.lock() {
+            if let Ok(id) = db::save_host(&conn, &input) {
+                let _ = db::touch_host(&conn, id);
+                if let Auth::Password { password } = &auth {
+                    if !password.is_empty() {
+                        let _ = db::set_secret(&conn, id, password);
+                    }
                 }
             }
-            Some(id)
         }
-    };
+    }
 
-    connect_core(app, session_state, zmodem_state, db_state.0.clone(), host, port, username, auth, host_id, conn_id).await
+    Ok(session_id)
 }
 
 /// 查询是否存在由堡垒机 CLI 拉起的待连接请求（返回脱敏 DTO，绝不回传密码）。
@@ -451,12 +458,15 @@ async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
         .map_err(|e| format!("检查更新任务异常: {e}"))
 }
 
-/// 在系统默认浏览器中打开外部链接（仅允许 http/https）。
+/// 在系统默认浏览器中打开外部链接（严格校验 http/https，拒绝控制字符与空白）。
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return Err("仅支持打开 http/https 链接".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+        return Err("链接包含非法字符".to_string());
     }
     #[cfg(target_os = "windows")]
     {
@@ -468,14 +478,14 @@ fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(trimmed)
+            .args(["--", trimmed])
             .spawn()
             .map_err(|e| format!("打开浏览器失败: {e}"))?;
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(trimmed)
+            .args(["--", trimmed])
             .spawn()
             .map_err(|e| format!("打开浏览器失败: {e}"))?;
     }
@@ -755,19 +765,18 @@ async fn local_cmd_open(
 fn pick_folder_dialog(default_dir: &std::path::Path) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        let init = default_dir.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
+        // 通过环境变量传入初始路径，避免将路径拼入 PowerShell 脚本产生注入风险
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
              $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; \
              $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
              $d.Description = '选择 sz 文件保存目录'; \
-             $d.SelectedPath = '{init}'; \
+             if ($env:TERMIX_DL_INIT) { $d.SelectedPath = $env:TERMIX_DL_INIT }; \
              $d.ShowNewFolderButton = $true; \
-             if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }} \
-             $f.Dispose()"
-        );
+             if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath } \
+             $f.Dispose()";
         let output = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", &script])
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", script])
+            .env("TERMIX_DL_INIT", default_dir.as_os_str())
             .output()
             .ok()?;
         let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -782,12 +791,14 @@ fn pick_folder_dialog(default_dir: &std::path::Path) -> Option<std::path::PathBu
     }
     #[cfg(target_os = "macos")]
     {
-        let init = default_dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "POSIX path of (choose folder with prompt \"选择 sz 文件保存目录\" default location POSIX file \"{init}\")"
-        );
+        // 通过 argv 传参，避免路径中的引号/换行/控制字符引发 AppleScript 注入
+        let script = "on run argv\n\
+             set initPath to item 1 of argv\n\
+             return POSIX path of (choose folder with prompt \"选择 sz 文件保存目录\" default location POSIX file initPath)\n\
+             end run";
         let output = std::process::Command::new("osascript")
-            .args(["-e", &script])
+            .args(["-e", script, "--"])
+            .arg(default_dir.as_os_str())
             .output()
             .ok()?;
         if !output.status.success() {
@@ -1372,7 +1383,7 @@ fn open_in_explorer(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .args(["-R", &path])
+            .args(["-R", "--", &path])
             .spawn()
             .map_err(|e| format!("在 Finder 中显示失败: {e}"))?;
     }
@@ -1383,6 +1394,7 @@ fn open_in_explorer(path: String) -> Result<(), String> {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from(&path));
         std::process::Command::new("xdg-open")
+            .arg("--")
             .arg(dir)
             .spawn()
             .map_err(|e| format!("打开文件管理器失败: {e}"))?;
@@ -1612,7 +1624,12 @@ async fn pf_start(
             }
         }
     });
-    pf_store.0.lock().await.insert(id, join);
+    let mut pf_map = pf_store.0.lock().await;
+    if pf_map.contains_key(&id) {
+        join.abort();
+        return Ok(());
+    }
+    pf_map.insert(id, join);
     Ok(())
 }
 
@@ -1637,6 +1654,9 @@ async fn ssh_exec_once(
     command: String,
     db_state: State<'_, DbState>,
 ) -> Result<String, String> {
+    if command.contains('\0') {
+        return Err("命令包含非法空字节".to_string());
+    }
     let (record, auth) = load_saved_auth(&db_state.0, host_id)?;
     let handle = SshSession::connect_raw(
         db_state.0.clone(),
@@ -1656,15 +1676,21 @@ async fn ssh_exec_once(
         .map_err(|e| format!("执行命令失败: {e}"))?;
     let mut out = Vec::new();
     let mut err = Vec::new();
-    while let Some(msg) = channel.wait().await {
-        match msg {
-            ChannelMsg::Data { data } => out.extend_from_slice(&data),
-            ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
-            ChannelMsg::Eof | ChannelMsg::Close => break,
-            _ => {}
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
         }
-    }
+    })
+    .await;
     drop(handle);
+    if read_res.is_err() {
+        return Err("远程命令执行超时（30s）".to_string());
+    }
     if out.is_empty() && !err.is_empty() {
         return Err(String::from_utf8_lossy(&err).trim().to_string());
     }
@@ -1808,8 +1834,14 @@ pub fn run() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                // 收紧 SQLite 库文件权限（仅当前用户可读写，防止同机其他用户读取 secrets 表）
+                // 收紧 SQLite 库及 WAL/SHM 伴随文件权限（仅当前用户可读写）
                 let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+                for suffix in ["-wal", "-shm"] {
+                    let companion = dir.join(format!("hosts.db{suffix}"));
+                    if companion.exists() {
+                        let _ = std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
             }
             app.manage(DbState(Arc::new(Mutex::new(conn))));
             Ok(())

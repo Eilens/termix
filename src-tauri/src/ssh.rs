@@ -12,6 +12,10 @@ pub type SharedDb = Arc<Mutex<rusqlite::Connection>>;
 /// `level`: `"info" | "ok" | "warn" | "error"`
 pub type ProgressCb = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn emit_progress(cb: &Option<ProgressCb>, stage: &str, level: &str, msg: &str) {
     if let Some(f) = cb {
         f(stage, level, msg);
@@ -81,7 +85,7 @@ impl russh::client::Handler for ClientHandler {
             _ => {
                 let msg = "服务器使用证书公钥，当前版本暂不支持校验".to_string();
                 emit_progress(&self.progress, "hostkey", "error", &msg);
-                *self.key_error.lock().unwrap() = Some(msg);
+                *lock_or_recover(&self.key_error) = Some(msg);
                 return Ok(false);
             }
         };
@@ -99,7 +103,7 @@ impl russh::client::Handler for ClientHandler {
                 Err(_) => {
                     let msg = "内部错误：数据库被锁定".to_string();
                     emit_progress(&self.progress, "hostkey", "error", &msg);
-                    *self.key_error.lock().unwrap() = Some(msg);
+                    *lock_or_recover(&self.key_error) = Some(msg);
                     return Ok(false);
                 }
             };
@@ -121,7 +125,7 @@ impl russh::client::Handler for ClientHandler {
                     "⚠ 服务器公钥指纹发生变化，已拒绝连接（防中间人）。\n原指纹 {existing}\n新指纹 {fp}\n如确认服务器确实换过密钥，请删除 known_hosts 后重连。"
                 );
                 emit_progress(&self.progress, "hostkey", "error", &msg);
-                *self.key_error.lock().unwrap() = Some(msg);
+                *lock_or_recover(&self.key_error) = Some(msg);
                 Ok(false)
             }
             Ok(None) => {
@@ -134,7 +138,7 @@ impl russh::client::Handler for ClientHandler {
                 if recorded.is_none() {
                     let msg = format!("记录服务器公钥指纹失败（{fp}），已拒绝连接");
                     emit_progress(&self.progress, "hostkey", "error", &msg);
-                    *self.key_error.lock().unwrap() = Some(msg);
+                    *lock_or_recover(&self.key_error) = Some(msg);
                     return Ok(false);
                 }
                 emit_progress(
@@ -148,7 +152,7 @@ impl russh::client::Handler for ClientHandler {
             Err(e) => {
                 let msg = format!("校验服务器公钥时出错: {e}");
                 emit_progress(&self.progress, "hostkey", "error", &msg);
-                *self.key_error.lock().unwrap() = Some(msg);
+                *lock_or_recover(&self.key_error) = Some(msg);
                 Ok(false)
             }
         }
@@ -235,7 +239,7 @@ impl SshSession {
         {
             Ok(Ok(h)) => h,
             Ok(Err(e)) => {
-                if let Some(msg) = key_error.lock().unwrap().take() {
+                if let Some(msg) = lock_or_recover(&key_error).take() {
                     return Err(msg);
                 }
                 return Err(format!("SSH 握手失败: {e}"));

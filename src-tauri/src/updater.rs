@@ -205,6 +205,25 @@ fn pick_best_asset<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Option<&'
         .map(|(_, a)| a)
 }
 
+/// 校验外部 URL 是否为受信任的 GitHub HTTPS 地址，防止异常响应诱导打开钓鱼链接。
+fn is_trusted_github_url(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.chars().any(|c| c.is_control() || c.is_whitespace() || c == '"') {
+        return false;
+    }
+    let Some(rest) = s.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "github.com"
+        || host == "api.github.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
 pub fn parse_release_json(current_version: &str, json_body: &str, os: &str, arch: &str) -> Result<UpdateCheckResult, String> {
     let rel: GhRelease = serde_json::from_str(json_body)
         .map_err(|e| format!("解析 GitHub Release 数据失败: {e}"))?;
@@ -228,9 +247,10 @@ pub fn parse_release_json(current_version: &str, json_body: &str, os: &str, arch
     let has_update = is_newer_version(current_version, &latest_clean);
     let html_url = rel
         .html_url
-        .filter(|u| !u.trim().is_empty())
+        .filter(|u| is_trusted_github_url(u))
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_string());
-    let best_asset = pick_best_asset(&rel.assets, os, arch);
+    let best_asset = pick_best_asset(&rel.assets, os, arch)
+        .filter(|a| is_trusted_github_url(&a.browser_download_url));
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -267,6 +287,8 @@ pub fn check_github_update() -> UpdateCheckResult {
         "-L",
         "--max-time",
         "10",
+        "--max-filesize",
+        "2097152",
         "-H",
         "Accept: application/vnd.github+json",
         "-H",
@@ -402,9 +424,9 @@ mod tests {
             "html_url": "https://github.com/Eilens/termix/releases/tag/v0.2.0",
             "published_at": "2026-12-30T10:00:00Z",
             "assets": [
-                { "name": "Termix_0.2.0_x64-setup.exe", "browser_download_url": "https://example.com/win.exe" },
-                { "name": "Termix_0.2.0_aarch64.dmg", "browser_download_url": "https://example.com/mac-arm.dmg" },
-                { "name": "Termix_0.2.0_amd64.AppImage", "browser_download_url": "https://example.com/linux.AppImage" }
+                { "name": "Termix_0.2.0_x64-setup.exe", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_x64-setup.exe" },
+                { "name": "Termix_0.2.0_aarch64.dmg", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_aarch64.dmg" },
+                { "name": "Termix_0.2.0_amd64.AppImage", "browser_download_url": "https://objects.githubusercontent.com/termix/Termix_0.2.0_amd64.AppImage" }
             ]
         }"#;
 
@@ -421,5 +443,18 @@ mod tests {
 
         let up_to_date = parse_release_json("0.2.0", json, "windows", "x86_64").unwrap();
         assert!(!up_to_date.has_update);
+
+        // Untrusted asset URL must be rejected and fall back to html_url
+        let evil = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://evil.example/fake",
+            "assets": [
+                { "name": "Termix_0.3.0_x64-setup.exe", "browser_download_url": "https://evil.example/malware.exe" }
+            ]
+        }"#;
+        let blocked = parse_release_json("0.1.0", evil, "windows", "x86_64").unwrap();
+        assert_eq!(blocked.html_url, RELEASES_PAGE_URL);
+        assert_eq!(blocked.download_url, RELEASES_PAGE_URL);
+        assert!(blocked.asset_name.is_none());
     }
 }

@@ -664,16 +664,6 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
 <script src="vendor/xterm.min.js"></script>
 <script src="vendor/addon-fit.js"></script>
 <script src="i18n.js"></script>
-<script>
-  (function waitTauri() {
-    if (window.__TAURI__) {
-      const s = document.createElement('script');
-      s.src = 'main.js';
-      document.body.appendChild(s);
-    } else {
-      setTimeout(waitTauri, 50);
-    }
-  })();
-</script>
+<script src="bootstrap.js"></script>
 </body>
 </html>

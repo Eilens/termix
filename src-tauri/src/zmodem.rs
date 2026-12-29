@@ -410,6 +410,9 @@ pub async fn read_header(
     }
 }
 
+/// 单个 ZMODEM 数据子包最大字节数（16 MiB），防止异常远端发不结束帧打爆内存。
+const MAX_SUBPACKET_LEN: usize = 16 * 1024 * 1024;
+
 /// Reads a single data subpacket, verifying CRC-16 or CRC-32.
 /// Returns `(data, frameend)`.
 pub async fn read_subpacket(
@@ -420,7 +423,12 @@ pub async fn read_subpacket(
     let mut data = Vec::with_capacity(1024);
     let frameend = loop {
         match read_zdl(reader, channel).await? {
-            Ok(b) => data.push(b),
+            Ok(b) => {
+                if data.len() >= MAX_SUBPACKET_LEN {
+                    return Err("ZMODEM 数据子包超过 16 MiB 安全上限".to_string());
+                }
+                data.push(b);
+            }
             Err(end) => break end,
         }
     };
@@ -516,16 +524,32 @@ pub fn downloads_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Sanitizes filename and avoids overwriting existing files.
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+/// Sanitizes filename across Windows/macOS/Linux and avoids overwriting existing files.
 pub fn unique_download_path(dir: &PathBuf, raw_name: &str) -> PathBuf {
-    let clean: String = raw_name
+    let mut clean: String = raw_name
         .chars()
         .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0' => '_',
+            c if c.is_control() => '_',
             _ => c,
         })
         .collect();
-    let clean = if clean.is_empty() { "download.bin".to_string() } else { clean };
+    clean = clean.trim_end_matches(|c| c == '.' || c == ' ').to_string();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        clean = "download.bin".to_string();
+    } else if is_windows_reserved_name(&clean) {
+        clean = format!("_{clean}");
+    }
     let candidate = dir.join(&clean);
     if !candidate.exists() {
         return candidate;
@@ -600,5 +624,16 @@ mod tests {
             Some(PathBuf::from("/mnt/dl"))
         );
         assert_eq!(parse_xdg_download_dir("XDG_DESKTOP_DIR=\"$HOME/Desktop\"", "/home/alice"), None);
+    }
+
+    #[test]
+    fn sanitizes_traversal_and_reserved_names() {
+        let dir = PathBuf::from("/tmp");
+        assert_eq!(unique_download_path(&dir, ".."), dir.join("download.bin"));
+        assert_eq!(unique_download_path(&dir, "."), dir.join("download.bin"));
+        assert_eq!(unique_download_path(&dir, "CON.txt"), dir.join("_CON.txt"));
+        assert_eq!(unique_download_path(&dir, "nul"), dir.join("_nul"));
+        assert_eq!(unique_download_path(&dir, "a/../../b.txt"), dir.join("a_.._.._b.txt"));
+        assert_eq!(unique_download_path(&dir, "report.pdf. "), dir.join("report.pdf"));
     }
 }

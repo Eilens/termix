@@ -42,6 +42,8 @@ pub struct HostInput {
 
 pub fn init(path: &std::path::Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
+    // 开启 WAL 模式与 busy_timeout，避免多窗口同时读写时出现 database is locked
+    let _ = conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS hosts (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
