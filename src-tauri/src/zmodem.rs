@@ -452,16 +452,63 @@ pub async fn read_subpacket(
     Ok((data, frameend))
 }
 
-/// Resolves the Windows Downloads directory (falls back to current dir).
+/// 从 XDG `user-dirs.dirs` 内容中解析 `XDG_DOWNLOAD_DIR` 并展开 `$HOME`。
+fn parse_xdg_download_dir(content: &str, home: &str) -> Option<PathBuf> {
+    for line in content.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("XDG_DOWNLOAD_DIR=") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'');
+            if val.is_empty() {
+                continue;
+            }
+            let expanded = if val == "$HOME" {
+                home.to_string()
+            } else if let Some(sub) = val.strip_prefix("$HOME/") {
+                format!("{}/{}", home.trim_end_matches('/'), sub)
+            } else {
+                val.to_string()
+            };
+            return Some(PathBuf::from(expanded));
+        }
+    }
+    None
+}
+
+/// Resolves the Downloads directory across Windows / macOS / Linux (falls back to home, then current dir).
 pub fn downloads_dir() -> PathBuf {
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        let p = PathBuf::from(profile).join("Downloads");
+        let p = PathBuf::from(&profile).join("Downloads");
         if p.is_dir() {
             return p;
         }
     }
     if let Ok(home) = std::env::var("HOME") {
-        let p = PathBuf::from(home).join("Downloads");
+        // Linux: 优先尊重 XDG_DOWNLOAD_DIR（兼容中文桌面如 ~/下载）
+        if let Ok(xdg_dl) = std::env::var("XDG_DOWNLOAD_DIR") {
+            let p = PathBuf::from(xdg_dl.trim());
+            if p.is_dir() {
+                return p;
+            }
+        }
+        let user_dirs = PathBuf::from(&home).join(".config").join("user-dirs.dirs");
+        if let Ok(content) = std::fs::read_to_string(&user_dirs) {
+            if let Some(p) = parse_xdg_download_dir(&content, &home) {
+                if p.is_dir() {
+                    return p;
+                }
+            }
+        }
+        let p = PathBuf::from(&home).join("Downloads");
+        if p.is_dir() {
+            return p;
+        }
+        let hp = PathBuf::from(&home);
+        if hp.is_dir() {
+            return hp;
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile);
         if p.is_dir() {
             return p;
         }
@@ -539,5 +586,19 @@ mod tests {
         let (n, s) = parse_zfile_info(b"test.txt\01234 1700000000 100644 0\0");
         assert_eq!(n, "test.txt");
         assert_eq!(s, 1234);
+    }
+
+    #[test]
+    fn parses_xdg_download_dir_with_home_expansion() {
+        let sample = "# comment\nXDG_DESKTOP_DIR=\"$HOME/桌面\"\nXDG_DOWNLOAD_DIR=\"$HOME/下载\"\n";
+        assert_eq!(
+            parse_xdg_download_dir(sample, "/home/alice"),
+            Some(PathBuf::from("/home/alice/下载"))
+        );
+        assert_eq!(
+            parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"/mnt/dl\"\n", "/home/alice"),
+            Some(PathBuf::from("/mnt/dl"))
+        );
+        assert_eq!(parse_xdg_download_dir("XDG_DESKTOP_DIR=\"$HOME/Desktop\"", "/home/alice"), None);
     }
 }

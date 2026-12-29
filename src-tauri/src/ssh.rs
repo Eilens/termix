@@ -52,6 +52,22 @@ impl ClientHandler {
     }
 }
 
+/// 展开路径开头的 `~` / `~/` / `~\` 为当前用户主目录（兼容 macOS/Linux/Windows）。
+pub fn expand_tilde(path: &str) -> std::path::PathBuf {
+    let trimmed = path.trim();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if trimmed == "~" {
+        if let Some(h) = home {
+            return std::path::PathBuf::from(h);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(h) = home {
+            return std::path::PathBuf::from(h).join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
 fn fingerprint_of(key: &russh::keys::PublicKey) -> String {
     key.fingerprint(russh::keys::HashAlg::Sha256).to_string()
 }
@@ -235,9 +251,15 @@ impl SshSession {
                 handle.authenticate_password(username, password).await
             }
             Auth::Key { key_path, passphrase } => {
-                emit_progress(&progress, "auth", "info", &format!("正在读取私钥 {key_path} …"));
-                let contents = std::fs::read(key_path)
-                    .map_err(|e| format!("读取私钥失败: {e}"))?;
+                let resolved_path = expand_tilde(key_path);
+                emit_progress(
+                    &progress,
+                    "auth",
+                    "info",
+                    &format!("正在读取私钥 {} …", resolved_path.display()),
+                );
+                let contents = std::fs::read(&resolved_path)
+                    .map_err(|e| format!("读取私钥失败 ({}): {e}", resolved_path.display()))?;
                 let text = std::str::from_utf8(&contents)
                     .map_err(|_| "私钥文件不是有效的 UTF-8 文本".to_string())?;
                 let mut key: PrivateKey = text
@@ -318,5 +340,25 @@ impl SshSession {
         emit_progress(&progress, "done", "ok", "终端会话已建立，正在进入交互界面");
 
         Ok(Self { handle, channel: Some(channel) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_tilde_resolves_home_prefix() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .expect("expected HOME or USERPROFILE to be set");
+        assert_eq!(expand_tilde("~"), home);
+        assert_eq!(expand_tilde("~/.ssh/id_ed25519"), home.join(".ssh/id_ed25519"));
+        assert_eq!(expand_tilde("~\\.ssh\\id_ed25519"), home.join(".ssh\\id_ed25519"));
+        assert_eq!(
+            expand_tilde("/abs/path/id_ed25519"),
+            std::path::PathBuf::from("/abs/path/id_ed25519")
+        );
     }
 }

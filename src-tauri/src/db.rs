@@ -1,7 +1,7 @@
 //! M2：主机簿与 known_hosts 的 SQLite 存储层。
 //!
 //! - `hosts` 表：保存主机条目（地址/端口/用户/认证方式），**不含密码**。
-//! - 密码/私钥口令统一存系统钥匙串（Windows 凭据管理器），见 store 模块的用法。
+//! - 密码/私钥口令保存在本地 SQLite 的 `secrets` 表中（macOS/Linux 启动时自动将目录设为 `0700`、库文件设为 `0600`）。
 //! - `known_hosts` 表：TOFU（首次信任并记录）模式的服务器公钥指纹。
 
 use rusqlite::{Connection, params, OptionalExtension};

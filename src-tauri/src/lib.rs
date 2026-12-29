@@ -1779,9 +1779,17 @@ pub fn run() {
 
     tauri::Builder::default()
         .setup(|app| {
-            // 数据库放在应用数据目录：%APPDATA%/com.termix.app/hosts.db（macOS: ~/Library/Application Support/com.termix.app/hosts.db）
+            // 数据库放在应用数据目录：
+            //   Windows: %APPDATA%/com.termix.app/hosts.db
+            //   macOS:   ~/Library/Application Support/com.termix.app/hosts.db
+            //   Linux:   $XDG_DATA_HOME/com.termix.app/hosts.db (默认 ~/.local/share/com.termix.app/hosts.db)
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
             let db_path = dir.join("hosts.db");
             // 若旧版 com.termius.lite/hosts.db 存在且新库尚未创建，自动迁移全部主机与配置
             if !db_path.exists() {
@@ -1797,6 +1805,12 @@ pub fn run() {
                 }
             }
             let conn = db::init(&db_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // 收紧 SQLite 库文件权限（仅当前用户可读写，防止同机其他用户读取 secrets 表）
+                let _ = std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600));
+            }
             app.manage(DbState(Arc::new(Mutex::new(conn))));
             Ok(())
         })
