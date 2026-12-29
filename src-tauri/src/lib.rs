@@ -756,6 +756,41 @@ fn pick_folder_dialog(default_dir: &std::path::Path) -> Option<std::path::PathBu
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
+        let init = default_dir.to_string_lossy().to_string();
+        // 优先调用 Linux 桌面原生目录选择框（zenity / kdialog），无 GUI 工具时回退默认下载目录
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--directory",
+                "--title=选择 sz 文件保存目录",
+                &format!("--filename={init}/"),
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let p = std::path::PathBuf::from(s);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            } else {
+                // 用户取消（exit 1）
+                return None;
+            }
+        } else if let Ok(out) = std::process::Command::new("kdialog")
+            .args(["--getexistingdirectory", &init, "--title", "选择 sz 文件保存目录"])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let p = std::path::PathBuf::from(s);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            } else {
+                return None;
+            }
+        }
         Some(default_dir.to_path_buf())
     }
 }

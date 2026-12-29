@@ -54,6 +54,29 @@ npm run build      # 产出 .app 与 .dmg（src-tauri/target/release/bundle/）
 
 > 若无本机 Mac，仓库内已提供 GitHub Actions 打包工作流 `.github/workflows/build-macos.yml`（可同时构建 Apple Silicon 与 Intel 两种 `.dmg`）。
 
+### Linux 运行与打包
+
+已支持 Linux（Ubuntu 22.04+ / Debian / Fedora 等主流发行版）：
+- 本地终端自动适配 `bash` / `zsh` / `sh` / `pwsh`（自动设置 `TERM=xterm-256color` 与 `\n` 换行）。
+- 剪贴板自动兼容 `wl-paste`/`wl-copy`（Wayland）、`xclip`、`xsel`（X11）。
+- `sz` 下载目录选择优先调用 `zenity`（GNOME/GTK）或 `kdialog`（KDE），未安装时回退到 `~/Downloads`。
+- 文件定位自动调用 `xdg-open`；应用图标已包含 `512x512` 的 [icon.png](src-tauri/icons/icon.png)。
+
+```bash
+# Ubuntu / Debian 前置依赖（含 Tauri 2 WebKitGTK 4.1 与 aws-lc-rs 所需的 cmake）
+sudo apt-get update
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf cmake
+
+cd termix
+npm install
+npm run dev        # 开发运行
+npm run build      # 产出 .deb / .rpm / .AppImage（src-tauri/target/release/bundle/）
+```
+
+> 若无本机 Linux，仓库内已提供 GitHub Actions 打包工作流 `.github/workflows/build-linux.yml`（`ubuntu-22.04` 自动构建 `.deb` / `.rpm` / `.AppImage`）。
+
 ## 功能验证（已在真机完成）
 
 自动化集成测试（本地起 russh 测试服务器，打真实 SSH 流量）：`cargo test`
