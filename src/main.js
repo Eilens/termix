@@ -3789,7 +3789,10 @@ let updateCheckInFlight = false;
 
 function syncUpdateSettingsUI(statusMsg) {
   const verEl = $('upd-cur-version');
-  if (verEl) verEl.textContent = `v${appVersionMeta.version}`;
+  if (verEl) {
+    const archTag = runtimePlatform.arch ? ` · ${runtimePlatform.arch}` : '';
+    verEl.textContent = `v${appVersionMeta.version}${archTag}`;
+  }
   const autoEl = $('set-auto-update');
   if (autoEl) autoEl.checked = appSettings.autoCheckUpdate !== false;
   const stEl = $('upd-status-text');

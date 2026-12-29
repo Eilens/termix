@@ -75,7 +75,17 @@ npm run dev        # 开发运行
 npm run build      # 产出 .deb / .rpm / .AppImage（src-tauri/target/release/bundle/）
 ```
 
-> 若无本机 Linux，仓库内已提供 GitHub Actions 打包工作流 `.github/workflows/build-linux.yml`（`ubuntu-22.04` 自动构建 `.deb` / `.rpm` / `.AppImage`）。
+> 若无本机 Linux，仓库内已提供 GitHub Actions 打包工作流 `.github/workflows/build-linux.yml`（同时构建 `amd64` 与 `arm64` 的 `.deb` / `.rpm` / `.AppImage`）。
+
+### 平台与架构支持矩阵（AMD64 / ARM64）
+
+| 操作系统 | AMD64 (`x86_64`) | ARM64 (`aarch64`) | GitHub Actions 工作流 |
+| --- | --- | --- | --- |
+| **Windows** | `x86_64-pc-windows-msvc` (`.exe` / `.msi`) | `aarch64-pc-windows-msvc` (`.exe` / `.msi`) | `.github/workflows/build-windows.yml` |
+| **macOS** | `x86_64-apple-darwin` (`.dmg` / `.app`) | `aarch64-apple-darwin` (`.dmg` / `.app`) | `.github/workflows/build-macos.yml` |
+| **Linux** | `x86_64-unknown-linux-gnu` (`.deb` / `.rpm` / `.AppImage`) | `aarch64-unknown-linux-gnu` (`.deb` / `.rpm` / `.AppImage`) | `.github/workflows/build-linux.yml` |
+
+> 应用内自动更新检查（`src-tauri/src/updater.rs`）已按 **OS + 架构** 严格匹配下载包：不会把 `amd64`/`x64` 安装包推荐给 `arm64` 设备（反之亦然）；当对应架构资产暂未上传时，自动回退到 GitHub Release 页面。
 
 ## 功能验证（已在真机完成）
 

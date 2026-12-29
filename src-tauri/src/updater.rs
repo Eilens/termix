@@ -141,11 +141,27 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
-/// 根据当前操作系统与架构从 Release 资产列表中挑出最匹配的下载链接。
+fn matches_arch(name_lower: &str, is_arm: bool) -> (bool, bool) {
+    let has_arm = name_lower.contains("aarch64")
+        || name_lower.contains("arm64")
+        || name_lower.contains("apple");
+    let has_amd64 = name_lower.contains("x86_64")
+        || name_lower.contains("amd64")
+        || name_lower.contains("x64")
+        || name_lower.contains("intel");
+    if is_arm {
+        (has_arm, has_amd64 && !has_arm)
+    } else {
+        (has_amd64, has_arm && !has_amd64)
+    }
+}
+
+/// 根据当前操作系统与架构从 Release 资产列表中挑出最匹配的下载链接（兼容 AMD64 / ARM64）。
 fn pick_best_asset<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Option<&'a GhAsset> {
     if assets.is_empty() {
         return None;
     }
+    let is_arm = arch == "aarch64" || arch == "arm64";
     let score = |a: &GhAsset| -> i32 {
         let name = a.name.to_ascii_lowercase();
         let mut s = 0;
@@ -170,15 +186,6 @@ fn pick_best_asset<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Option<&'
                 } else {
                     return -1;
                 }
-                let is_arm = arch == "aarch64" || arch == "arm64";
-                if is_arm && (name.contains("aarch64") || name.contains("arm64") || name.contains("apple")) {
-                    s += 4;
-                } else if !is_arm && (name.contains("x86_64") || name.contains("x64") || name.contains("intel")) {
-                    s += 4;
-                }
-                if name.contains("universal") {
-                    s += 2;
-                }
             }
             _ => {
                 if name.ends_with(".appimage") {
@@ -191,6 +198,15 @@ fn pick_best_asset<'a>(assets: &'a [GhAsset], os: &str, arch: &str) -> Option<&'
                     return -1;
                 }
             }
+        }
+        let (matched, mismatched) = matches_arch(&name, is_arm);
+        if matched {
+            s += 20;
+        } else if name.contains("universal") {
+            s += 12;
+        } else if mismatched {
+            // 明确是另一种架构时跳过，避免把 x64 包推荐给 arm64（或反之）
+            return -1;
         }
         s
     };
@@ -425,21 +441,44 @@ mod tests {
             "published_at": "2026-12-30T10:00:00Z",
             "assets": [
                 { "name": "Termix_0.2.0_x64-setup.exe", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_x64-setup.exe" },
+                { "name": "Termix_0.2.0_arm64-setup.exe", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_arm64-setup.exe" },
                 { "name": "Termix_0.2.0_aarch64.dmg", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_aarch64.dmg" },
-                { "name": "Termix_0.2.0_amd64.AppImage", "browser_download_url": "https://objects.githubusercontent.com/termix/Termix_0.2.0_amd64.AppImage" }
+                { "name": "Termix_0.2.0_x64.dmg", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_x64.dmg" },
+                { "name": "Termix_0.2.0_amd64.AppImage", "browser_download_url": "https://objects.githubusercontent.com/termix/Termix_0.2.0_amd64.AppImage" },
+                { "name": "Termix_0.2.0_aarch64.AppImage", "browser_download_url": "https://objects.githubusercontent.com/termix/Termix_0.2.0_aarch64.AppImage" }
             ]
         }"#;
 
-        let win = parse_release_json("0.1.0", json, "windows", "x86_64").unwrap();
-        assert!(win.has_update);
-        assert_eq!(win.latest_version.as_deref(), Some("0.2.0"));
-        assert_eq!(win.asset_name.as_deref(), Some("Termix_0.2.0_x64-setup.exe"));
+        let win_x64 = parse_release_json("0.1.0", json, "windows", "x86_64").unwrap();
+        assert!(win_x64.has_update);
+        assert_eq!(win_x64.asset_name.as_deref(), Some("Termix_0.2.0_x64-setup.exe"));
 
-        let mac = parse_release_json("0.1.0", json, "macos", "aarch64").unwrap();
-        assert_eq!(mac.asset_name.as_deref(), Some("Termix_0.2.0_aarch64.dmg"));
+        let win_arm = parse_release_json("0.1.0", json, "windows", "aarch64").unwrap();
+        assert_eq!(win_arm.asset_name.as_deref(), Some("Termix_0.2.0_arm64-setup.exe"));
 
-        let linux = parse_release_json("0.1.0", json, "linux", "x86_64").unwrap();
-        assert_eq!(linux.asset_name.as_deref(), Some("Termix_0.2.0_amd64.AppImage"));
+        let mac_arm = parse_release_json("0.1.0", json, "macos", "aarch64").unwrap();
+        assert_eq!(mac_arm.asset_name.as_deref(), Some("Termix_0.2.0_aarch64.dmg"));
+
+        let mac_x64 = parse_release_json("0.1.0", json, "macos", "x86_64").unwrap();
+        assert_eq!(mac_x64.asset_name.as_deref(), Some("Termix_0.2.0_x64.dmg"));
+
+        let linux_x64 = parse_release_json("0.1.0", json, "linux", "x86_64").unwrap();
+        assert_eq!(linux_x64.asset_name.as_deref(), Some("Termix_0.2.0_amd64.AppImage"));
+
+        let linux_arm = parse_release_json("0.1.0", json, "linux", "aarch64").unwrap();
+        assert_eq!(linux_arm.asset_name.as_deref(), Some("Termix_0.2.0_aarch64.AppImage"));
+
+        // Never recommend mismatched arch installer when only the other arch exists
+        let only_amd64 = r#"{
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/Eilens/termix/releases/tag/v0.2.0",
+            "assets": [
+                { "name": "Termix_0.2.0_amd64.AppImage", "browser_download_url": "https://github.com/Eilens/termix/releases/download/v0.2.0/Termix_0.2.0_amd64.AppImage" }
+            ]
+        }"#;
+        let arm_fallback = parse_release_json("0.1.0", only_amd64, "linux", "aarch64").unwrap();
+        assert!(arm_fallback.asset_name.is_none());
+        assert_eq!(arm_fallback.download_url, "https://github.com/Eilens/termix/releases/tag/v0.2.0");
 
         let up_to_date = parse_release_json("0.2.0", json, "windows", "x86_64").unwrap();
         assert!(!up_to_date.has_update);
