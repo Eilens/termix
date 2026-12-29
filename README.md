@@ -160,6 +160,27 @@ Windows Registry Editor Version 5.00
 @="\"C:\\path\\to\\termix.exe\" \"%1\""
 ```
 
+## 版本管理与自动更新
+
+应用启动后会自动静默请求 GitHub Releases API（`https://api.github.com/repos/Eilens/termix/releases/latest`），按 SemVer 比较版本号：
+- 若发现新版本，顶部自动弹出更新提示条（支持查看更新说明、按当前系统与架构自动匹配 `.exe`/`.msi`/`.dmg`/`.AppImage`/`.deb` 下载链接、或「忽略此版本」）。
+- 也可在 **设置 → 关于与版本更新** 中查看当前版本、手动点击 **检查更新** 或开关自动检查。
+
+### 发布新版本步骤
+
+1. 同步修改版本号（三处保持一致）：
+   - `package.json`（如需）
+   - `src-tauri/Cargo.toml` → `version = "0.2.0"`
+   - `src-tauri/tauri.conf.json` → `"version": "0.2.0"`
+2. 提交并打标签推送：
+   ```bash
+   git add -A
+   git commit -m "chore: release v0.2.0"
+   git tag v0.2.0
+   git push origin main --tags
+   ```
+3. 在 GitHub **Releases** 页面创建正式 Release（tag `v0.2.0`，非 draft/prerelease）并上传各平台安装包，已安装客户端即会自动提示更新。
+
 ## 后续路线（M3+）
 
 - SFTP 文件传输（russh-sftp）

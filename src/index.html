@@ -41,6 +41,19 @@
     </div>
   </header>
 
+  <!-- 新版本更新提示条（发现 GitHub 新 Release 时自动显示） -->
+  <div id="update-banner" hidden>
+    <div class="ub-left">
+      <span class="ub-dot"></span>
+      <span id="ub-text"></span>
+    </div>
+    <div class="ub-actions">
+      <button id="ub-view-btn" class="ub-btn primary" type="button" data-i18n="upd.view">查看并更新</button>
+      <button id="ub-skip-btn" class="ub-btn" type="button" data-i18n="upd.skip">忽略此版本</button>
+      <button id="ub-close-btn" class="ub-close" type="button" title="关闭">×</button>
+    </div>
+  </div>
+
   <div id="body">
     <nav id="sidenav">
       <button class="nav-item active" data-nav="hosts">
@@ -71,6 +84,7 @@
       <button class="nav-item" data-nav="settings">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span data-i18n="nav.settings">Settings</span>
+        <span id="nav-update-dot" class="nav-update-dot" hidden></span>
       </button>
     </nav>
 
@@ -569,6 +583,31 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
                 <thead><tr><th>功能</th><th style="width:140px">分类</th><th style="width:200px">快捷键（点击录制）</th><th style="width:80px">操作</th></tr></thead>
                 <tbody id="shortcuts-tbody"></tbody>
               </table>
+            </div>
+          </section>
+
+          <section class="settings-section">
+            <h3 data-i18n="upd.section">关于与版本更新</h3>
+            <div class="settings-card">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">Termix <span id="upd-cur-version" class="pill info">v0.1.0</span></div>
+                  <div class="setting-desc" id="upd-status-text" data-i18n="upd.source_desc">更新源：GitHub Releases（Eilens/termix）</div>
+                </div>
+                <div class="setting-ctrl">
+                  <button id="btn-open-releases" class="btn-tool" type="button" data-i18n="upd.open_releases">Releases 页面</button>
+                  <button id="btn-check-update" class="btn-primary-sm" type="button" data-i18n="upd.check_now">检查更新</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label" data-i18n="upd.auto_label">启动时自动检查更新</div>
+                  <div class="setting-desc" data-i18n="upd.auto_desc">打开软件时静默检测 GitHub 是否有新版本发布</div>
+                </div>
+                <div class="setting-ctrl">
+                  <label class="inline-check"><input id="set-auto-update" type="checkbox" checked> <span data-i18n="upd.enabled">启用</span></label>
+                </div>
+              </div>
             </div>
           </section>
         </div>

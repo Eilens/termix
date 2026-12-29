@@ -178,6 +178,18 @@ window.I18N_DICTS = {
     'conn.preparing': '正在准备连接…',
     'conn.connected': '已连接，正在打开终端…',
     'conn.failed': '连接失败',
+
+    // Updater
+    'upd.section': '关于与版本更新',
+    'upd.source_desc': '更新源：GitHub Releases（Eilens/termix）',
+    'upd.open_releases': 'Releases 页面',
+    'upd.check_now': '检查更新',
+    'upd.checking': '检查中…',
+    'upd.auto_label': '启动时自动检查更新',
+    'upd.auto_desc': '打开软件时静默检测 GitHub 是否有新版本发布',
+    'upd.enabled': '启用',
+    'upd.view': '查看并更新',
+    'upd.skip': '忽略此版本',
   },
   'en-US': {
     // Nav & topbar
@@ -357,6 +369,18 @@ window.I18N_DICTS = {
     'conn.preparing': 'Preparing connection…',
     'conn.connected': 'Connected, opening terminal…',
     'conn.failed': 'Connection failed',
+
+    // Updater
+    'upd.section': 'About & Updates',
+    'upd.source_desc': 'Update source: GitHub Releases (Eilens/termix)',
+    'upd.open_releases': 'Releases Page',
+    'upd.check_now': 'Check for Updates',
+    'upd.checking': 'Checking…',
+    'upd.auto_label': 'Auto-check on startup',
+    'upd.auto_desc': 'Silently check GitHub Releases for newer versions on launch',
+    'upd.enabled': 'Enabled',
+    'upd.view': 'View & Update',
+    'upd.skip': 'Skip Version',
   },
 };
 

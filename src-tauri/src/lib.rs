@@ -1,6 +1,7 @@
 pub mod bastion;
 pub mod db;
 pub mod ssh;
+pub mod updater;
 pub mod zmodem;
 
 use base64::Engine;
@@ -433,6 +434,51 @@ async fn ssh_disconnect(id: String, app: AppHandle, state: State<'_, SessionStor
     state.0.lock().await.remove(&id);
     // 事件由读写任务在退出前发出；这里兜底通知一次
     let _ = app.emit(format!("ssh-closed-{id}").as_str(), ());
+    Ok(())
+}
+
+/// 返回当前应用版本与 GitHub 仓库信息。
+#[tauri::command]
+fn app_version_info() -> updater::VersionInfo {
+    updater::version_info()
+}
+
+/// 检查 GitHub Releases（`Eilens/termix`）是否存在新版本。
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateCheckResult, String> {
+    tokio::task::spawn_blocking(updater::check_github_update)
+        .await
+        .map_err(|e| format!("检查更新任务异常: {e}"))
+}
+
+/// 在系统默认浏览器中打开外部链接（仅允许 http/https）。
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持打开 http/https 链接".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1760,6 +1806,9 @@ pub fn run() {
         .manage(ZmodemUploadStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .invoke_handler(tauri::generate_handler![
             platform_info,
+            app_version_info,
+            check_for_updates,
+            open_external_url,
             clipboard_read_text,
             clipboard_write_text,
             bastion_pending_info,

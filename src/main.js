@@ -3088,6 +3088,8 @@ const appSettings = {
   cursorStyle: 'block',
   cursorBlink: true,
   scrollback: 5000,
+  autoCheckUpdate: true,
+  ignoredVersion: '',
   shortcuts: { ...DEFAULT_SHORTCUTS },
 };
 
@@ -3157,6 +3159,8 @@ async function loadSettings() {
     if (all.cursorStyle) appSettings.cursorStyle = all.cursorStyle;
     if (all.cursorBlink != null) appSettings.cursorBlink = all.cursorBlink !== 'false';
     if (all.scrollback) appSettings.scrollback = Math.max(500, Math.min(50000, parseInt(all.scrollback, 10) || 5000));
+    if (all.autoCheckUpdate != null) appSettings.autoCheckUpdate = all.autoCheckUpdate !== 'false';
+    if (all.ignoredVersion != null) appSettings.ignoredVersion = all.ignoredVersion;
     if (all.qcVisible != null) qcVisible = all.qcVisible !== 'false';
     if (all.tsOpen != null) tsOpen = all.tsOpen === 'true';
     if (all.tsActiveTab) tsActiveTab = all.tsActiveTab;
@@ -3202,6 +3206,7 @@ function renderSettingsView() {
   // Language & Terminal controls
   if ($('set-lang')) $('set-lang').value = appSettings.lang || 'zh-CN';
   populateLocalShellOptions();
+  if (typeof syncUpdateSettingsUI === 'function') syncUpdateSettingsUI();
   $('set-font-size').value = appSettings.fontSize;
   $('set-font-size-val').textContent = `${appSettings.fontSize}px`;
   $('set-font-family').value = appSettings.fontFamily;
@@ -3595,9 +3600,154 @@ $('ts-snippet-add')?.addEventListener('click', () => {
 });
 $('ts-history-refresh')?.addEventListener('click', renderTermSidebarHistory);
 
+/* ================= 版本管理与 GitHub 更新检查 ================= */
+let appVersionMeta = { version: '0.1.0', repo: 'Eilens/termix', releases_url: 'https://github.com/Eilens/termix/releases' };
+let latestUpdateResult = null;
+let updateCheckInFlight = false;
+
+function syncUpdateSettingsUI(statusMsg) {
+  const verEl = $('upd-cur-version');
+  if (verEl) verEl.textContent = `v${appVersionMeta.version}`;
+  const autoEl = $('set-auto-update');
+  if (autoEl) autoEl.checked = appSettings.autoCheckUpdate !== false;
+  const stEl = $('upd-status-text');
+  if (stEl && statusMsg != null) stEl.textContent = statusMsg;
+}
+
+function showUpdateBanner(res) {
+  latestUpdateResult = res;
+  const dot = $('nav-update-dot');
+  if (dot) dot.hidden = !res?.has_update;
+  const banner = $('update-banner');
+  if (!banner) return;
+  if (!res?.has_update) {
+    banner.hidden = true;
+    return;
+  }
+  const textEl = $('ub-text');
+  if (textEl) {
+    textEl.textContent = `发现新版本 v${res.latest_version}（当前 v${res.current_version}）`;
+  }
+  banner.hidden = false;
+}
+
+function openUpdateModal(res) {
+  if (!res) return;
+  const dateStr = res.published_at ? String(res.published_at).slice(0, 10) : '';
+  const notes = (res.release_notes || '').trim() || '暂无更新说明，可前往 GitHub Releases 查看详情。';
+  const assetTip = res.asset_name ? `<span class="pill ok">${escapeHtml(res.asset_name)}</span>` : '';
+  const html =
+    `<div class="upd-modal-meta">` +
+    `<span class="pill">当前 v${escapeHtml(res.current_version)}</span>` +
+    `<span>→</span>` +
+    `<span class="pill info">最新 v${escapeHtml(res.latest_version || '')}</span>` +
+    (dateStr ? `<span>${escapeHtml(dateStr)}</span>` : '') +
+    assetTip +
+    `</div>` +
+    `<div class="upd-notes">${escapeHtml(notes)}</div>` +
+    `<div class="upd-links">` +
+    `<button id="upd-open-page-link" class="btn-tool" type="button">打开 GitHub Releases 页面</button>` +
+    `</div>`;
+  openSubModal(res.release_name || `Termix v${res.latest_version}`, html, '前往下载', async () => {
+    try {
+      await invoke('open_external_url', { url: res.download_url || res.html_url });
+      showToast('已在浏览器中打开下载链接', 'info');
+    } catch (e) {
+      showToast(String(e));
+    }
+    closeSubModal();
+  });
+  setTimeout(() => {
+    $('upd-open-page-link')?.addEventListener('click', () => {
+      invoke('open_external_url', { url: res.html_url || appVersionMeta.releases_url }).catch(() => {});
+    });
+  }, 0);
+}
+
+async function runUpdateCheck({ silent = false } = {}) {
+  if (updateCheckInFlight) return;
+  updateCheckInFlight = true;
+  const btn = $('btn-check-update');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = window.t('upd.checking');
+  }
+  try {
+    const res = await invoke('check_for_updates');
+    if (res.current_version) appVersionMeta.version = res.current_version;
+    if (res.error) {
+      syncUpdateSettingsUI(`检查失败：${res.error}`);
+      if (!silent) showToast(res.error);
+      return;
+    }
+    if (res.no_release) {
+      syncUpdateSettingsUI(`当前 v${res.current_version}（GitHub 暂未发布正式 Release）`);
+      showUpdateBanner({ has_update: false });
+      if (!silent) showToast('GitHub 暂未发布正式 Release', 'info');
+      return;
+    }
+    if (res.has_update) {
+      syncUpdateSettingsUI(`发现新版本 v${res.latest_version}（当前 v${res.current_version}）`);
+      const skipped = silent && appSettings.ignoredVersion && appSettings.ignoredVersion === res.latest_version;
+      if (skipped) {
+        const dot = $('nav-update-dot');
+        if (dot) dot.hidden = false;
+        latestUpdateResult = res;
+      } else {
+        showUpdateBanner(res);
+      }
+      if (!silent) openUpdateModal(res);
+    } else {
+      syncUpdateSettingsUI(`已是最新版本 v${res.current_version}`);
+      showUpdateBanner({ has_update: false });
+      if (!silent) showToast(`当前已是最新版本 v${res.current_version}`, 'info');
+    }
+  } catch (err) {
+    const msg = String(err);
+    syncUpdateSettingsUI(`检查失败：${msg}`);
+    if (!silent) showToast(`检查更新失败: ${msg}`);
+  } finally {
+    updateCheckInFlight = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = window.t('upd.check_now');
+    }
+  }
+}
+
+$('ub-view-btn')?.addEventListener('click', () => openUpdateModal(latestUpdateResult));
+$('ub-skip-btn')?.addEventListener('click', () => {
+  if (latestUpdateResult?.latest_version) {
+    appSettings.ignoredVersion = latestUpdateResult.latest_version;
+    saveSetting('ignoredVersion', appSettings.ignoredVersion);
+    showToast(`已忽略 v${appSettings.ignoredVersion}，有更高版本时仍会提醒`, 'info');
+  }
+  if ($('update-banner')) $('update-banner').hidden = true;
+});
+$('ub-close-btn')?.addEventListener('click', () => {
+  if ($('update-banner')) $('update-banner').hidden = true;
+});
+$('btn-check-update')?.addEventListener('click', () => runUpdateCheck({ silent: false }));
+$('btn-open-releases')?.addEventListener('click', () => {
+  invoke('open_external_url', { url: appVersionMeta.releases_url }).catch(e => showToast(String(e)));
+});
+$('set-auto-update')?.addEventListener('change', e => {
+  appSettings.autoCheckUpdate = e.target.checked;
+  saveSetting('autoCheckUpdate', String(appSettings.autoCheckUpdate));
+});
+
 /* ================= 初始化 ================= */
 loadSettings().then(async () => {
+  try {
+    const v = await invoke('app_version_info');
+    if (v?.version) appVersionMeta = { ...appVersionMeta, ...v };
+  } catch (e) {}
+  syncUpdateSettingsUI();
   refreshHosts();
+  // 后台静默检查 GitHub Releases 新版本
+  if (appSettings.autoCheckUpdate !== false) {
+    setTimeout(() => runUpdateCheck({ silent: true }), 2500);
+  }
   try {
     const launch = await invoke('bastion_pending_info');
     if (launch && launch.host) {
