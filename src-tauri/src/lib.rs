@@ -2,6 +2,7 @@ pub mod bastion;
 pub mod db;
 pub mod ssh;
 pub mod updater;
+pub mod vault;
 pub mod zmodem;
 
 use base64::Engine;
@@ -67,13 +68,21 @@ fn emit_conn_log(app: &AppHandle, conn_id: Option<&str>, stage: &str, level: &st
     }
 }
 
-/// 读取已保存主机的连接参数和认证信息。
-fn load_saved_auth(db: &ssh::SharedDb, host_id: i64) -> Result<(db::HostRecord, Auth), String> {
-    let (record, secret) = {
+/// 读取已保存主机的连接参数和认证信息（若启用主密码加密则自动解密）。
+fn load_saved_auth(
+    db: &ssh::SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+) -> Result<(db::HostRecord, Auth), String> {
+    let (record, raw_secret) = {
         let conn = db.lock().map_err(|_| "数据库被锁定".to_string())?;
         let r = db::get_host(&conn, host_id)?.ok_or_else(|| format!("主机 #{host_id} 不存在"))?;
         let s = db::get_secret(&conn, host_id)?;
         (r, s)
+    };
+    let secret = match raw_secret {
+        Some(s) => Some(vault::maybe_decrypt(vault_state, &s)?),
+        None => None,
     };
     let auth = match record.auth_type.as_str() {
         "key" => {
@@ -93,10 +102,16 @@ fn load_saved_auth(db: &ssh::SharedDb, host_id: i64) -> Result<(db::HostRecord, 
     Ok((record, auth))
 }
 
-/// 凭据读写：存 SQLite secrets 表（个人工具本地存储，替代 keyring）。
-fn db_set_secret(db: &DbState, host_id: i64, secret: &str) -> Result<(), String> {
+/// 凭据读写：存 SQLite secrets 表（启用主密码加密时自动使用 AES-256-GCM 加解密）。
+fn db_set_secret(
+    db: &DbState,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    secret: &str,
+) -> Result<(), String> {
     let conn = db.0.lock().map_err(|_| "数据库被锁定".to_string())?;
-    db::set_secret(&conn, host_id, secret)
+    let stored = vault::maybe_encrypt(&conn, vault_state, secret)?;
+    db::set_secret(&conn, host_id, &stored)
 }
 
 fn db_get_secret(db: &DbState, host_id: i64) -> Result<Option<String>, String> {
@@ -108,6 +123,72 @@ fn db_delete_secret(db: &DbState, host_id: i64) {
     if let Ok(conn) = db.0.lock() {
         db::delete_secret(&conn, host_id);
     }
+}
+
+// ---------- Vault（主密码静态加密） ----------
+
+#[tauri::command]
+fn vault_status(
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<vault::VaultStatus, String> {
+    let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    Ok(vault::status(&conn, &vault_state))
+}
+
+#[tauri::command]
+async fn vault_enable(
+    password: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<vault::VaultStatus, String> {
+    let mut conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    vault::enable(&mut conn, &vault_state, &password)?;
+    Ok(vault::status(&conn, &vault_state))
+}
+
+#[tauri::command]
+async fn vault_unlock(
+    password: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<vault::VaultStatus, String> {
+    let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    vault::unlock(&conn, &vault_state, &password)?;
+    Ok(vault::status(&conn, &vault_state))
+}
+
+#[tauri::command]
+fn vault_lock(
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<vault::VaultStatus, String> {
+    vault::lock(&vault_state);
+    let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    Ok(vault::status(&conn, &vault_state))
+}
+
+#[tauri::command]
+async fn vault_change_password(
+    current_password: String,
+    new_password: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<vault::VaultStatus, String> {
+    let mut conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    vault::change_password(&mut conn, &vault_state, &current_password, &new_password)?;
+    Ok(vault::status(&conn, &vault_state))
+}
+
+#[tauri::command]
+async fn vault_disable(
+    current_password: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<vault::VaultStatus, String> {
+    let mut conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    vault::disable(&mut conn, &vault_state, &current_password)?;
+    Ok(vault::status(&conn, &vault_state))
 }
 
 /// 供 ssh_connect / ssh_connect_saved 共用的内部连接流程。
@@ -250,6 +331,7 @@ async fn ssh_connect(
     ready_state: State<'_, SessionReadyStore>,
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
 ) -> Result<String, String> {
     let existing_id = {
         let conn = db_state
@@ -302,7 +384,9 @@ async fn ssh_connect(
                 let _ = db::touch_host(&conn, id);
                 if let Auth::Password { password } = &auth {
                     if !password.is_empty() {
-                        let _ = db::set_secret(&conn, id, password);
+                        if let Ok(stored) = vault::maybe_encrypt(&conn, &vault_state, password) {
+                            let _ = db::set_secret(&conn, id, &stored);
+                        }
                     }
                 }
             }
@@ -402,8 +486,9 @@ async fn ssh_connect_saved(
     ready_state: State<'_, SessionReadyStore>,
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
 ) -> Result<String, String> {
-    let (record, auth) = load_saved_auth(&db_state.0, host_id)?;
+    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
 
     connect_core(
         app,
@@ -1513,11 +1598,16 @@ fn host_has_secret(host_id: i64, state: State<'_, DbState>) -> bool {
 
 /// 显式写入凭据。
 #[tauri::command]
-fn host_set_secret(host_id: i64, secret: String, state: State<'_, DbState>) -> Result<(), String> {
+fn host_set_secret(
+    host_id: i64,
+    secret: String,
+    state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<(), String> {
     if secret.is_empty() {
         db_delete_secret(&state, host_id);
     } else {
-        db_set_secret(&state, host_id, &secret)?;
+        db_set_secret(&state, &vault_state, host_id, &secret)?;
     }
     Ok(())
 }
@@ -1532,6 +1622,7 @@ fn host_list(state: State<'_, DbState>) -> Result<Vec<db::HostRecord>, String> {
 fn host_save(
     input: db::HostInput,
     state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
 ) -> Result<i64, String> {
     let id = {
         let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
@@ -1541,7 +1632,7 @@ fn host_save(
         if secret.is_empty() {
             db_delete_secret(&state, id);
         } else {
-            db_set_secret(&state, id, secret)?;
+            db_set_secret(&state, &vault_state, id, secret)?;
         }
     }
     Ok(id)
@@ -1584,8 +1675,17 @@ fn keychain_list(state: State<'_, DbState>) -> Result<Vec<db::KeychainRecord>, S
 }
 
 #[tauri::command]
-fn keychain_save(input: db::KeychainInput, state: State<'_, DbState>) -> Result<i64, String> {
+fn keychain_save(
+    mut input: db::KeychainInput,
+    state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<i64, String> {
     let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    if let Some(sec) = input.secret.as_deref() {
+        if !sec.is_empty() {
+            input.secret = Some(vault::maybe_encrypt(&conn, &vault_state, sec)?);
+        }
+    }
     db::save_keychain(&conn, &input)
 }
 
@@ -1652,6 +1752,7 @@ async fn pf_running(pf_store: State<'_, PfStore>) -> Result<Vec<i64>, String> {
 async fn pf_start(
     id: i64,
     db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
     pf_store: State<'_, PfStore>,
 ) -> Result<(), String> {
     if pf_store.0.lock().await.contains_key(&id) {
@@ -1661,7 +1762,7 @@ async fn pf_start(
         let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
         db::get_port_forward(&conn, id)?.ok_or_else(|| format!("转发规则 #{id} 不存在"))?
     };
-    let (record, auth) = load_saved_auth(&db_state.0, rule.host_id)?;
+    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, rule.host_id)?;
     let bind_addr = format!("{}:{}", rule.local_host, rule.local_port);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
@@ -1742,11 +1843,12 @@ async fn ssh_exec_once(
     host_id: i64,
     command: String,
     db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
 ) -> Result<String, String> {
     if command.contains('\0') {
         return Err("命令包含非法空字节".to_string());
     }
-    let (record, auth) = load_saved_auth(&db_state.0, host_id)?;
+    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
     let handle = SshSession::connect_raw(
         db_state.0.clone(),
         &record.hostname,
@@ -1805,11 +1907,17 @@ fn logs_clear(state: State<'_, DbState>) -> Result<(), String> {
 #[tauri::command]
 fn settings_get_all(state: State<'_, DbState>) -> Result<HashMap<String, String>, String> {
     let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
-    db::get_all_settings(&conn)
+    let mut map = db::get_all_settings(&conn)?;
+    // 不向前端暴露 vault 内部元数据（盐值、校验密文）
+    map.retain(|k, _| !k.starts_with("vault_"));
+    Ok(map)
 }
 
 #[tauri::command]
 fn settings_set(key: String, value: String, state: State<'_, DbState>) -> Result<(), String> {
+    if key.starts_with("vault_") {
+        return Err("不允许通过通用设置接口修改加密元数据".to_string());
+    }
     let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
     db::set_setting(&conn, &key, &value)
 }
@@ -1936,6 +2044,7 @@ pub fn run() {
             Ok(())
         })
         .manage(PendingLaunch(Mutex::new(pending_launch)))
+        .manage(vault::VaultState::default())
         .manage(SessionStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(SessionReadyStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(PfStore(Arc::new(TokioMutex::new(HashMap::new()))))
@@ -1947,6 +2056,12 @@ pub fn run() {
             open_external_url,
             clipboard_read_text,
             clipboard_write_text,
+            vault_status,
+            vault_enable,
+            vault_unlock,
+            vault_lock,
+            vault_change_password,
+            vault_disable,
             bastion_pending_info,
             bastion_connect_pending,
             ssh_connect,

@@ -1088,6 +1088,10 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
 
 const connectingHosts = new Set();
 async function connectSavedHost(h) {
+  if (vaultState.enabled && !vaultState.unlocked) {
+    openVaultUnlockModal({ onSuccess: () => connectSavedHost(h) });
+    return null;
+  }
   if (connectingHosts.has(h.id)) {
     showToast('正在连接中，请稍候…', 'info');
     return null;
@@ -3211,6 +3215,7 @@ function renderSettingsView() {
   if ($('set-lang')) $('set-lang').value = appSettings.lang || 'zh-CN';
   populateLocalShellOptions();
   if (typeof syncUpdateSettingsUI === 'function') syncUpdateSettingsUI();
+  if (typeof refreshVaultStatus === 'function') refreshVaultStatus();
   $('set-font-size').value = appSettings.fontSize;
   $('set-font-size-val').textContent = `${appSettings.fontSize}px`;
   $('set-font-family').value = appSettings.fontFamily;
@@ -3604,6 +3609,179 @@ $('ts-snippet-add')?.addEventListener('click', () => {
 });
 $('ts-history-refresh')?.addEventListener('click', renderTermSidebarHistory);
 
+/* ================= 主密码静态加密（Argon2id + AES-256-GCM） ================= */
+let vaultState = { enabled: false, unlocked: true };
+
+function renderVaultUI() {
+  const badge = $('vault-status-badge');
+  const btnEnable = $('btn-vault-enable');
+  const btnUnlock = $('btn-vault-unlock');
+  const btnLock = $('btn-vault-lock');
+  const btnChange = $('btn-vault-change');
+  const btnDisable = $('btn-vault-disable');
+  if (!badge) return;
+
+  if (!vaultState.enabled) {
+    badge.className = 'pill';
+    badge.textContent = '未启用';
+  } else if (vaultState.unlocked) {
+    badge.className = 'pill ok';
+    badge.textContent = '已启用 · 已解锁';
+  } else {
+    badge.className = 'pill warn';
+    badge.textContent = '已启用 · 已锁定';
+  }
+  if (btnEnable) btnEnable.hidden = vaultState.enabled;
+  if (btnUnlock) btnUnlock.hidden = !(vaultState.enabled && !vaultState.unlocked);
+  if (btnLock) btnLock.hidden = !(vaultState.enabled && vaultState.unlocked);
+  if (btnChange) btnChange.hidden = !vaultState.enabled;
+  if (btnDisable) btnDisable.hidden = !vaultState.enabled;
+}
+
+async function refreshVaultStatus() {
+  try {
+    vaultState = await invoke('vault_status');
+  } catch (e) {}
+  renderVaultUI();
+  return vaultState;
+}
+
+function openVaultUnlockModal({ onSuccess = null, title = '解锁凭据库' } = {}) {
+  openSubModal(
+    title,
+    `<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">已启用主密码加密，请输入主密码以解锁本地 SSH 凭据。</div>` +
+    `<label>主密码<input id="vault-unlock-pw" type="password" placeholder="输入主密码"></label>` +
+    `<div id="vault-modal-err" style="color:#f87171;font-size:12px;margin-top:4px" hidden></div>`,
+    '解锁',
+    async () => {
+      const pw = $('vault-unlock-pw')?.value || '';
+      const errEl = $('vault-modal-err');
+      if (!pw) {
+        if (errEl) { errEl.textContent = '请输入主密码'; errEl.hidden = false; }
+        return;
+      }
+      try {
+        vaultState = await invoke('vault_unlock', { password: pw });
+        renderVaultUI();
+        closeSubModal();
+        showToast('凭据库已解锁', 'info');
+        if (onSuccess) await onSuccess();
+      } catch (e) {
+        if (errEl) { errEl.textContent = String(e); errEl.hidden = false; }
+      }
+    }
+  );
+  setTimeout(() => {
+    const inp = $('vault-unlock-pw');
+    if (inp) {
+      inp.focus();
+      inp.onkeydown = e => { if (e.key === 'Enter') $('sub-modal-ok')?.click(); };
+    }
+  }, 50);
+}
+
+$('btn-vault-enable')?.addEventListener('click', () => {
+  openSubModal(
+    '启用主密码加密',
+    `<div style="font-size:12px;color:#fbbf24;margin-bottom:10px">⚠ 请牢记主密码！忘记主密码将无法恢复已保存的 SSH 密码与密钥口令。</div>` +
+    `<label>新主密码（至少 6 位）<input id="vault-new-pw" type="password" placeholder="输入新主密码"></label>` +
+    `<label>确认主密码<input id="vault-confirm-pw" type="password" placeholder="再次输入主密码"></label>` +
+    `<div id="vault-modal-err" style="color:#f87171;font-size:12px;margin-top:4px" hidden></div>`,
+    '启用加密',
+    async () => {
+      const pw1 = $('vault-new-pw')?.value || '';
+      const pw2 = $('vault-confirm-pw')?.value || '';
+      const errEl = $('vault-modal-err');
+      if (pw1.length < 6) {
+        if (errEl) { errEl.textContent = '主密码长度至少需要 6 位'; errEl.hidden = false; }
+        return;
+      }
+      if (pw1 !== pw2) {
+        if (errEl) { errEl.textContent = '两次输入的主密码不一致'; errEl.hidden = false; }
+        return;
+      }
+      try {
+        vaultState = await invoke('vault_enable', { password: pw1 });
+        renderVaultUI();
+        closeSubModal();
+        showToast('已启用主密码静态加密，现有凭据已完成迁移', 'info');
+      } catch (e) {
+        if (errEl) { errEl.textContent = String(e); errEl.hidden = false; }
+      }
+    }
+  );
+  setTimeout(() => $('vault-new-pw')?.focus(), 50);
+});
+
+$('btn-vault-unlock')?.addEventListener('click', () => openVaultUnlockModal());
+
+$('btn-vault-lock')?.addEventListener('click', async () => {
+  try {
+    vaultState = await invoke('vault_lock');
+    renderVaultUI();
+    showToast('凭据库已锁定', 'info');
+  } catch (e) {
+    showToast(String(e));
+  }
+});
+
+$('btn-vault-change')?.addEventListener('click', () => {
+  openSubModal(
+    '修改主密码',
+    `<label>当前主密码<input id="vault-cur-pw" type="password" placeholder="输入当前主密码"></label>` +
+    `<label>新主密码（至少 6 位）<input id="vault-new-pw" type="password" placeholder="输入新主密码"></label>` +
+    `<label>确认新主密码<input id="vault-confirm-pw" type="password" placeholder="再次输入新主密码"></label>` +
+    `<div id="vault-modal-err" style="color:#f87171;font-size:12px;margin-top:4px" hidden></div>`,
+    '保存修改',
+    async () => {
+      const cur = $('vault-cur-pw')?.value || '';
+      const pw1 = $('vault-new-pw')?.value || '';
+      const pw2 = $('vault-confirm-pw')?.value || '';
+      const errEl = $('vault-modal-err');
+      if (pw1.length < 6) {
+        if (errEl) { errEl.textContent = '新主密码长度至少需要 6 位'; errEl.hidden = false; }
+        return;
+      }
+      if (pw1 !== pw2) {
+        if (errEl) { errEl.textContent = '两次输入的新主密码不一致'; errEl.hidden = false; }
+        return;
+      }
+      try {
+        vaultState = await invoke('vault_change_password', { currentPassword: cur, newPassword: pw1 });
+        renderVaultUI();
+        closeSubModal();
+        showToast('主密码已更新，所有凭据已重新加密', 'info');
+      } catch (e) {
+        if (errEl) { errEl.textContent = String(e); errEl.hidden = false; }
+      }
+    }
+  );
+  setTimeout(() => $('vault-cur-pw')?.focus(), 50);
+});
+
+$('btn-vault-disable')?.addEventListener('click', () => {
+  openSubModal(
+    '关闭主密码加密',
+    `<div style="font-size:12px;color:#fbbf24;margin-bottom:10px">关闭后，本地保存的 SSH 凭据将恢复为明文存储在 SQLite 中。</div>` +
+    `<label>当前主密码<input id="vault-cur-pw" type="password" placeholder="输入当前主密码确认"></label>` +
+    `<div id="vault-modal-err" style="color:#f87171;font-size:12px;margin-top:4px" hidden></div>`,
+    '确认关闭',
+    async () => {
+      const cur = $('vault-cur-pw')?.value || '';
+      const errEl = $('vault-modal-err');
+      try {
+        vaultState = await invoke('vault_disable', { currentPassword: cur });
+        renderVaultUI();
+        closeSubModal();
+        showToast('已关闭主密码加密', 'info');
+      } catch (e) {
+        if (errEl) { errEl.textContent = String(e); errEl.hidden = false; }
+      }
+    }
+  );
+  setTimeout(() => $('vault-cur-pw')?.focus(), 50);
+});
+
 /* ================= 版本管理与 GitHub 更新检查 ================= */
 let appVersionMeta = { version: '0.1.0', repo: 'Eilens/termix', releases_url: 'https://github.com/Eilens/termix/releases' };
 let latestUpdateResult = null;
@@ -3742,12 +3920,16 @@ $('set-auto-update')?.addEventListener('change', e => {
 
 /* ================= 初始化 ================= */
 loadSettings().then(async () => {
+  await refreshVaultStatus();
   try {
     const v = await invoke('app_version_info');
     if (v?.version) appVersionMeta = { ...appVersionMeta, ...v };
   } catch (e) {}
   syncUpdateSettingsUI();
   refreshHosts();
+  if (vaultState.enabled && !vaultState.unlocked) {
+    openVaultUnlockModal();
+  }
   // 后台静默检查 GitHub Releases 新版本
   if (appSettings.autoCheckUpdate !== false) {
     setTimeout(() => runUpdateCheck({ silent: true }), 2500);

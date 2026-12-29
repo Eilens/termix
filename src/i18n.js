@@ -190,6 +190,16 @@ window.I18N_DICTS = {
     'upd.enabled': '启用',
     'upd.view': '查看并更新',
     'upd.skip': '忽略此版本',
+
+    // Vault
+    'vault.section': '安全与凭据加密',
+    'vault.label': '主密码加密',
+    'vault.desc': '使用 Argon2id + AES-256-GCM 静态加密本地保存的 SSH 密码与密钥口令',
+    'vault.enable': '启用加密',
+    'vault.unlock': '解锁',
+    'vault.lock': '立即锁定',
+    'vault.change': '修改主密码',
+    'vault.disable': '关闭加密',
   },
   'en-US': {
     // Nav & topbar
@@ -381,6 +391,16 @@ window.I18N_DICTS = {
     'upd.enabled': 'Enabled',
     'upd.view': 'View & Update',
     'upd.skip': 'Skip Version',
+
+    // Vault
+    'vault.section': 'Security & Encryption',
+    'vault.label': 'Master Password Encryption',
+    'vault.desc': 'Encrypt locally saved SSH passwords & passphrases with Argon2id + AES-256-GCM',
+    'vault.enable': 'Enable',
+    'vault.unlock': 'Unlock',
+    'vault.lock': 'Lock Now',
+    'vault.change': 'Change Password',
+    'vault.disable': 'Disable',
   },
 };
 

@@ -587,6 +587,25 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
           </section>
 
           <section class="settings-section">
+            <h3 data-i18n="vault.section">安全与凭据加密</h3>
+            <div class="settings-card">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label"><span data-i18n="vault.label">主密码加密</span> <span id="vault-status-badge" class="pill">未启用</span></div>
+                  <div class="setting-desc" id="vault-status-desc" data-i18n="vault.desc">使用 Argon2id + AES-256-GCM 静态加密本地保存的 SSH 密码与密钥口令</div>
+                </div>
+                <div class="setting-ctrl" id="vault-actions">
+                  <button id="btn-vault-enable" class="btn-primary-sm" type="button" data-i18n="vault.enable">启用加密</button>
+                  <button id="btn-vault-unlock" class="btn-primary-sm" type="button" data-i18n="vault.unlock" hidden>解锁</button>
+                  <button id="btn-vault-lock" class="btn-tool" type="button" data-i18n="vault.lock" hidden>立即锁定</button>
+                  <button id="btn-vault-change" class="btn-tool" type="button" data-i18n="vault.change" hidden>修改主密码</button>
+                  <button id="btn-vault-disable" class="btn-tool danger-text" type="button" data-i18n="vault.disable" hidden>关闭加密</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <h3 data-i18n="upd.section">关于与版本更新</h3>
             <div class="settings-card">
               <div class="setting-row">
