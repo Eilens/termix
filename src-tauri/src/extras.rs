@@ -11,7 +11,7 @@ use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -42,12 +42,14 @@ pub fn load_host_auth(
                 .key_path
                 .clone()
                 .ok_or_else(|| "该主机未配置私钥路径".to_string())?;
-            Auth::Key { key_path, passphrase: secret }
+            Auth::Key {
+                key_path,
+                passphrase: secret,
+            }
         }
         _ => {
-            let password = secret.ok_or_else(|| {
-                "该主机未保存密码，请编辑主机并填写密码".to_string()
-            })?;
+            let password =
+                secret.ok_or_else(|| "该主机未保存密码，请编辑主机并填写密码".to_string())?;
             Auth::Password { password }
         }
     };
@@ -66,10 +68,17 @@ pub fn connect_handle_with_jump<'a>(
     progress: Option<ProgressCb>,
     visited: &'a mut HashSet<i64>,
     depth: usize,
-) -> Pin<Box<dyn Future<Output = Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String>> + Send + 'a>> {
+) -> Pin<
+    Box<
+        dyn Future<Output = Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String>>
+            + Send
+            + 'a,
+    >,
+> {
     Box::pin(async move {
         let Some(jid) = jump_host_id else {
-            let h = SshSession::connect_raw_with_progress(db, host, port, username, auth, progress).await?;
+            let h = SshSession::connect_raw_with_progress(db, host, port, username, auth, progress)
+                .await?;
             return Ok((h, Vec::new()));
         };
         if depth >= MAX_JUMP_DEPTH {
@@ -85,7 +94,14 @@ pub fn connect_handle_with_jump<'a>(
             jrec.label.clone()
         };
         if let Some(ref cb) = progress {
-            cb("tcp", "info", &format!("正在连接跳板机 {jlabel} ({}:{}) …", jrec.hostname, jrec.port));
+            cb(
+                "tcp",
+                "info",
+                &format!(
+                    "正在连接跳板机 {jlabel} ({}:{}) …",
+                    jrec.hostname, jrec.port
+                ),
+            );
         }
 
         let (jump_handle, mut keepers) = connect_handle_with_jump(
@@ -103,7 +119,11 @@ pub fn connect_handle_with_jump<'a>(
         .await?;
 
         if let Some(ref cb) = progress {
-            cb("tcp", "info", &format!("通过跳板机 {jlabel} 建立隧道至 {host}:{port} …"));
+            cb(
+                "tcp",
+                "info",
+                &format!("通过跳板机 {jlabel} 建立隧道至 {host}:{port} …"),
+            );
         }
         let channel = jump_handle
             .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
@@ -114,25 +134,23 @@ pub fn connect_handle_with_jump<'a>(
             cb("tcp", "ok", &format!("跳板机隧道已建立 → {host}:{port}"));
         }
 
-        let target_handle = SshSession::connect_over_stream(
-            db, stream, host, port, username, auth, progress, 0,
-        )
-        .await?;
+        let target_handle =
+            SshSession::connect_over_stream(db, stream, host, port, username, auth, progress, 0)
+                .await?;
         keepers.push(jump_handle);
         Ok((target_handle, keepers))
     })
 }
 
-/// 通过 `russh-sftp` 在指定主机上打开真实 SFTP 会话。
-pub async fn open_sftp(
+pub async fn connect_saved_handle(
     db: &SharedDb,
     vault_state: &vault::VaultState,
     host_id: i64,
-) -> Result<(SftpSession, Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String> {
+) -> Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String> {
     let (record, auth) = load_host_auth(db, vault_state, host_id)?;
     let mut visited = HashSet::new();
     visited.insert(host_id);
-    let (handle, keepers) = connect_handle_with_jump(
+    connect_handle_with_jump(
         db.clone(),
         vault_state,
         &record.hostname,
@@ -144,7 +162,22 @@ pub async fn open_sftp(
         &mut visited,
         0,
     )
-    .await?;
+    .await
+}
+
+pub async fn open_sftp(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+) -> Result<
+    (
+        SftpSession,
+        Handle<ClientHandler>,
+        Vec<Handle<ClientHandler>>,
+    ),
+    String,
+> {
+    let (handle, keepers) = connect_saved_handle(db, vault_state, host_id).await?;
     let channel = handle
         .channel_open_session()
         .await
@@ -170,7 +203,13 @@ pub struct SftpEntry {
 
 fn format_unix_mode(mode: u32, is_dir: bool) -> String {
     let mut s = String::with_capacity(10);
-    s.push(if is_dir { 'd' } else if (mode & 0o170000) == 0o120000 { 'l' } else { '-' });
+    s.push(if is_dir {
+        'd'
+    } else if (mode & 0o170000) == 0o120000 {
+        'l'
+    } else {
+        '-'
+    });
     for shift in [6, 3, 0] {
         let bits = (mode >> shift) & 0o7;
         s.push(if bits & 4 != 0 { 'r' } else { '-' });
@@ -187,12 +226,12 @@ pub async fn sftp_list_dir(
     path: &str,
 ) -> Result<(String, Vec<SftpEntry>), String> {
     let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
-    let target = if path.trim().is_empty() || path.trim() == "~" {
+    let target = if path.is_empty() || path == "~" {
         sftp.canonicalize(".")
             .await
-            .unwrap_or_else(|_| "/".to_string())
+            .map_err(|e| format!("无法解析主目录: {e}"))?
     } else {
-        path.trim().to_string()
+        path.to_string()
     };
     let read_dir = sftp
         .read_dir(&target)
@@ -201,7 +240,7 @@ pub async fn sftp_list_dir(
     let mut entries = Vec::new();
     for entry in read_dir {
         let name = entry.file_name();
-        if name == "." || name == ".." {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
             continue;
         }
         let meta = entry.metadata();
@@ -215,7 +254,11 @@ pub async fn sftp_list_dir(
             mtime: meta.mtime,
         });
     }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
     drop(sftp);
     drop(handle);
     drop(keepers);
@@ -267,7 +310,7 @@ pub async fn sftp_download_file(
         .await
         .map_err(|e| format!("打开远程文件失败: {e}"))?;
     let dest = crate::zmodem::unique_download_path(&local_dir.to_path_buf(), filename);
-    let mut local = tokio::fs::File::create(&dest)
+    let mut local = tokio::fs::File::create_new(&dest)
         .await
         .map_err(|e| format!("创建本地文件失败: {e}"))?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -287,7 +330,10 @@ pub async fn sftp_download_file(
                 .map_err(|e| format!("写入本地文件失败: {e}"))?;
             total += n as u64;
         }
-        Ok(())
+        local
+            .flush()
+            .await
+            .map_err(|e| format!("写入本地文件失败: {e}"))
     }
     .await;
     drop(local);
@@ -302,6 +348,31 @@ pub async fn sftp_download_file(
     Ok((dest.to_string_lossy().to_string(), total))
 }
 
+fn validate_operation_path(path: &str) -> Result<(), String> {
+    let last = path.rsplit('/').next().unwrap_or_default();
+    if path.contains('\0') || matches!(last, "" | "." | "..") {
+        return Err("拒绝操作根目录或非法路径".into());
+    }
+    Ok(())
+}
+
+async fn finish_upload<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+) -> Result<(), String> {
+    for chunk in data.chunks(64 * 1024) {
+        writer
+            .write_all(chunk)
+            .await
+            .map_err(|e| format!("上传数据失败: {e}"))?;
+    }
+    // russh-sftp 的 write_all 只保证请求入队，shutdown 等待所有 WRITE 与 CLOSE 应答。
+    writer
+        .shutdown()
+        .await
+        .map_err(|e| format!("服务器确认写入失败: {e}"))
+}
+
 pub async fn sftp_upload_file(
     db: &SharedDb,
     vault_state: &vault::VaultState,
@@ -309,48 +380,77 @@ pub async fn sftp_upload_file(
     remote_dir: &str,
     filename: &str,
     data: &[u8],
+    overwrite: bool,
 ) -> Result<String, String> {
     if data.len() > MAX_SFTP_UPLOAD_BYTES {
-        return Err("单文件上传暂限制 64 MiB 以内".to_string());
+        return Err("单文件上传暂限制 64 MiB 以内".into());
     }
-    let safe_name = filename
-        .chars()
-        .map(|c| if c == '/' || c == '\\' || c == '\0' || c.is_control() { '_' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
-        return Err("非法文件名".to_string());
+    validate_operation_path(filename)?;
+    if filename.contains(['/', '\\']) || filename.chars().any(char::is_control) {
+        return Err("非法文件名".into());
     }
-    let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
-    let base_dir = if remote_dir.trim().is_empty() || remote_dir.trim() == "~" {
-        sftp.canonicalize(".")
+    let (sftp, _handle, _keepers) = open_sftp(db, vault_state, host_id).await?;
+    let dir = match remote_dir {
+        "" | "~" => sftp
+            .canonicalize(".")
             .await
-            .unwrap_or_else(|_| "/".to_string())
-    } else {
-        remote_dir.trim().to_string()
+            .map_err(|e| format!("无法解析主目录: {e}"))?,
+        _ => remote_dir.to_owned(),
     };
-    let base = base_dir.trim_end_matches('/');
-    let remote_path = if base.is_empty() {
-        format!("/{safe_name}")
-    } else {
-        format!("{base}/{safe_name}")
+    let base = dir.trim_end_matches('/');
+    let dest = format!("{base}/{filename}");
+    let existing = match sftp.symlink_metadata(&dest).await {
+        Ok(meta) if !meta.is_regular() => return Err("拒绝覆盖目录、符号链接或特殊文件".into()),
+        Ok(_) if !overwrite => return Err("目标文件已存在，请刷新目录再确认覆盖".into()),
+        Ok(meta) => Some(meta),
+        Err(russh_sftp::client::error::Error::Status(status))
+            if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+        {
+            None
+        }
+        Err(e) => return Err(format!("检查目标文件失败: {e}")),
     };
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let tmp = format!("{base}/.termix-{:032x}.part", u128::from_le_bytes(nonce));
+    let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+    attrs.permissions = Some(0o600);
     let mut remote = sftp
-        .open_with_flags(&remote_path, OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE)
+        .open_with_flags_and_attributes(
+            &tmp,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            attrs,
+        )
         .await
-        .map_err(|e| format!("创建远程文件失败: {e}"))?;
-    for chunk in data.chunks(64 * 1024) {
-        remote
-            .write_all(chunk)
-            .await
-            .map_err(|e| format!("上传数据失败: {e}"))?;
+        .map_err(|e| format!("创建远程临时文件失败: {e}"))?;
+    let result = async {
+        finish_upload(&mut remote, data).await?;
+        if let Some(meta) = existing {
+            let mut mode = russh_sftp::protocol::FileAttributes::empty();
+            mode.permissions = meta.permissions.map(|v| v & 0o777);
+            sftp.set_metadata(&tmp, mode)
+                .await
+                .map_err(|e| format!("保留文件权限失败: {e}"))?;
+            if !sftp
+                .posix_rename(&tmp, &dest)
+                .await
+                .map_err(|e| format!("替换远程文件失败: {e}"))?
+            {
+                return Err("服务器不支持原子覆盖，请换名上传，原文件已保留".into());
+            }
+        } else {
+            sftp.rename(&tmp, &dest)
+                .await
+                .map_err(|e| format!("保存远程文件失败: {e}"))?;
+        }
+        Ok(dest)
     }
+    .await;
     drop(remote);
-    drop(sftp);
-    drop(handle);
-    drop(keepers);
-    Ok(remote_path)
+    if result.is_err() {
+        let _ = sftp.remove_file(&tmp).await;
+    }
+    result
 }
 
 pub async fn sftp_mkdir(
@@ -377,9 +477,8 @@ pub async fn sftp_rename(
     old_path: &str,
     new_path: &str,
 ) -> Result<(), String> {
-    if old_path.contains('\0') || new_path.contains('\0') || old_path.trim().is_empty() || new_path.trim().is_empty() {
-        return Err("非法路径".to_string());
-    }
+    validate_operation_path(old_path)?;
+    validate_operation_path(new_path)?;
     let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
     let res = sftp
         .rename(old_path, new_path)
@@ -398,17 +497,14 @@ pub async fn sftp_remove(
     remote_path: &str,
     is_dir: bool,
 ) -> Result<(), String> {
-    let trimmed = remote_path.trim();
-    if trimmed.is_empty() || trimmed == "/" || trimmed == "." || trimmed == ".." || trimmed.contains('\0') {
-        return Err("拒绝删除根目录或非法路径".to_string());
-    }
+    validate_operation_path(remote_path)?;
     let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
     let res = if is_dir {
-        sftp.remove_dir(trimmed)
+        sftp.remove_dir(remote_path)
             .await
             .map_err(|e| format!("删除目录失败（请先清空目录）: {e}"))
     } else {
-        sftp.remove_file(trimmed)
+        sftp.remove_file(remote_path)
             .await
             .map_err(|e| format!("删除文件失败: {e}"))
     };
@@ -499,6 +595,10 @@ pub fn parse_monitor_output(raw: &str) -> Option<MonitorSample> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupHost {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub jump_host_id: Option<i64>,
     pub label: String,
     pub group_name: String,
     pub hostname: String,
@@ -553,6 +653,8 @@ pub fn build_backup_json(
             None
         };
         hosts.push(BackupHost {
+            id: Some(h.id),
+            jump_host_id: h.jump_host_id,
             label: h.label,
             group_name: h.group_name,
             hostname: h.hostname,
@@ -600,8 +702,8 @@ pub fn import_backup_json(
         return Err("备份包含密码且凭据库已锁定，请先输入主密码解锁后再导入".to_string());
     }
 
-    let existing_groups: HashSet<String> = db::list_groups(conn)?.into_iter().collect();
-    let existing_snips: HashSet<(String, String)> = db::list_snippets(conn)?
+    let mut existing_groups: HashSet<String> = db::list_groups(conn)?.into_iter().collect();
+    let mut existing_snips: HashSet<(String, String)> = db::list_snippets(conn)?
         .into_iter()
         .map(|s| (s.label, s.command))
         .collect();
@@ -613,51 +715,95 @@ pub fn import_backup_json(
     let mut groups_added = 0usize;
     for g in bundle.groups {
         let trimmed = g.trim();
-        if !trimmed.is_empty() && !existing_groups.contains(trimmed) {
-            if db::create_group(&tx, trimmed).is_ok() {
-                groups_added += 1;
-            }
+        if !trimmed.is_empty() && existing_groups.insert(trimmed.to_owned()) {
+            db::create_group(&tx, trimmed)?;
+            groups_added += 1;
         }
     }
 
     let mut hosts_added = 0usize;
-    for h in bundle.hosts {
-        if h.hostname.trim().is_empty() {
-            continue;
+    // 逐层解析备份内的旧 ID，绝不把源库的主键直接用在目标库。
+    let mut pending = bundle.hosts;
+    let mut mapped = HashMap::new();
+    let mut depths = HashMap::<i64, usize>::new();
+    for _ in 0..=MAX_JUMP_DEPTH {
+        if pending.is_empty() {
+            break;
         }
-        let port = if h.port == 0 { 22 } else { h.port };
-        let username = if h.username.trim().is_empty() {
-            "root".to_string()
-        } else {
-            h.username
-        };
-        if db::find_host(&tx, &h.hostname, port, &username)?.is_some() {
-            continue;
-        }
-        let input = db::HostInput {
-            id: None,
-            label: h.label,
-            group_name: if h.group_name.trim().is_empty() {
-                "默认".to_string()
-            } else {
-                h.group_name
-            },
-            hostname: h.hostname,
-            port,
-            username,
-            auth_type: if h.auth_type == "key" { "key".into() } else { "password".into() },
-            key_path: h.key_path,
-            jump_host_id: None,
-            secret: None,
-        };
-        let new_id = db::save_host(&tx, &input)?;
-        if let Some(sec) = h.secret.as_deref() {
-            if !sec.is_empty() {
-                let stored = vault::maybe_encrypt(&tx, vault_state, sec)?;
-                db::set_secret(&tx, new_id, &stored)?;
+        let mut deferred = Vec::new();
+        for h in pending {
+            let jump_host_id = match h.jump_host_id {
+                None => None,
+                Some(id) => match mapped.get(&id) {
+                    Some(&local) => Some(local),
+                    None => {
+                        deferred.push(h);
+                        continue;
+                    }
+                },
+            };
+            let depth = h.jump_host_id.map_or(0, |id| depths[&id] + 1usize);
+            if depth > MAX_JUMP_DEPTH {
+                return Err("备份中的跳板机层级过深，已取消导入".into());
             }
+            if let Some(old_id) = h.id {
+                if mapped.contains_key(&old_id) {
+                    return Err("备份中存在重复主机 ID".into());
+                }
+                depths.insert(old_id, depth);
+            }
+            if h.hostname.trim().is_empty() {
+                continue;
+            }
+            let port = if h.port == 0 { 22 } else { h.port };
+            let username = if h.username.trim().is_empty() {
+                "root".to_string()
+            } else {
+                h.username
+            };
+            if let Some(existing) = db::find_host(&tx, &h.hostname, port, &username, jump_host_id)?
+            {
+                if let Some(old_id) = h.id {
+                    mapped.insert(old_id, existing);
+                }
+                continue;
+            }
+            let input = db::HostInput {
+                id: None,
+                label: h.label,
+                group_name: if h.group_name.trim().is_empty() {
+                    "默认".to_string()
+                } else {
+                    h.group_name
+                },
+                hostname: h.hostname,
+                port,
+                username,
+                auth_type: if h.auth_type == "key" {
+                    "key".into()
+                } else {
+                    "password".into()
+                },
+                key_path: h.key_path,
+                jump_host_id,
+                secret: None,
+            };
+            let new_id = db::save_host(&tx, &input)?;
+            if let Some(sec) = h.secret.as_deref() {
+                if !sec.is_empty() {
+                    let stored = vault::maybe_encrypt(&tx, vault_state, sec)?;
+                    db::set_secret(&tx, new_id, &stored)?;
+                }
+            }
+            if let Some(old_id) = h.id {
+                mapped.insert(old_id, new_id);
+            }
+            hosts_added += 1;
         }
-        hosts_added += 1;
+        pending = deferred;
+    }
+    if !pending.is_empty() {
+        return Err("备份中的跳板机缺失、循环引用或层级过深，已取消导入".into());
     }
 
     let mut snippets_added = 0usize;
@@ -665,7 +811,7 @@ pub fn import_backup_json(
         if s.label.trim().is_empty() || s.command.trim().is_empty() {
             continue;
         }
-        if existing_snips.contains(&(s.label.clone(), s.command.clone())) {
+        if !existing_snips.insert((s.label.clone(), s.command.clone())) {
             continue;
         }
         let input = db::SnippetInput {
@@ -674,9 +820,8 @@ pub fn import_backup_json(
             group_name: s.group_name,
             command: s.command,
         };
-        if db::save_snippet(&tx, &input).is_ok() {
-            snippets_added += 1;
-        }
+        db::save_snippet(&tx, &input)?;
+        snippets_added += 1;
     }
 
     tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
@@ -691,6 +836,125 @@ pub fn import_backup_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upload_waits_for_write_and_close_status() {
+        // 内存 SFTP v3 对端，分别在 WRITE、CLOSE 返回错误。
+        for fail_at in [0u8, 6, 4] {
+            let (client, mut peer) = tokio::io::duplex(1024);
+            let server = tokio::spawn(async move {
+                for kind in [1u8, 3, 6, 4] {
+                    let len = peer.read_u32().await.unwrap();
+                    let mut request = vec![0; len as usize];
+                    peer.read_exact(&mut request).await.unwrap();
+                    assert_eq!(request[0], kind);
+                    let reply = match kind {
+                        1 => vec![2, 0, 0, 0, 3], // VERSION
+                        3 => [&[102][..], &request[1..5], &[0, 0, 0, 1, b'f']].concat(),
+                        _ => {
+                            let status = if fail_at == kind { 4u32 } else { 0 };
+                            [&[101][..], &request[1..5], &status.to_be_bytes(), &[0; 8]].concat()
+                        }
+                    };
+                    peer.write_u32(reply.len() as u32).await.unwrap();
+                    peer.write_all(&reply).await.unwrap();
+                    if kind == fail_at {
+                        break;
+                    }
+                }
+            });
+            let session = SftpSession::new(client).await.unwrap();
+            let mut remote = session.create("test").await.unwrap();
+            let result = finish_upload(&mut remote, b"content").await;
+            server.await.unwrap();
+            assert_eq!(result.is_ok(), fail_at == 0, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_special_paths_without_normalizing_names() {
+        for path in ["", "/", "//", ".", "..", "/dir/..", "/dir/.", "/dir/\0"] {
+            assert!(validate_operation_path(path).is_err());
+        }
+        for path in ["/dir/report ", "/dir/ ", "/dir/.. "] {
+            assert!(validate_operation_path(path).is_ok());
+        }
+    }
+
+    #[test]
+    fn backup_rejects_forward_order_chain_exceeding_depth() {
+        let vault = vault::VaultState::default();
+        let mut db = db::init(std::path::Path::new(":memory:")).unwrap();
+        let hosts: Vec<_> = (0..=MAX_JUMP_DEPTH + 1)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i, "jump_host_id": i.checked_sub(1), "hostname": i.to_string(),
+                    "label": "test", "group_name": "test", "username": "root",
+                    "auth_type": "password", "port": 22
+                })
+            })
+            .collect();
+        let json = serde_json::json!({
+            "app":"Termix", "version":"0", "exported_at":0, "includes_secrets":false,
+            "hosts":hosts, "groups":[], "snippets":[]
+        });
+        assert!(import_backup_json(&mut db, &vault, &json.to_string()).is_err());
+        assert!(db::list_hosts(&db).unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_remaps_routes_across_databases_and_rolls_back_missing_jumps() {
+        let vault = vault::VaultState::default();
+        let mut source = db::init(std::path::Path::new(":memory:")).unwrap();
+        let mut target = db::init(std::path::Path::new(":memory:")).unwrap();
+        let mut input = db::HostInput {
+            id: None,
+            label: "gateway".into(),
+            hostname: "gateway".into(),
+            port: 22,
+            username: "root".into(),
+            group_name: "test".into(),
+            auth_type: "password".into(),
+            key_path: None,
+            jump_host_id: None,
+            secret: None,
+        };
+        let gateway = db::save_host(&source, &input).unwrap();
+        input.hostname = "app".into();
+        input.label = "app".into();
+        db::save_host(&target, &input).unwrap(); // 同地址直连必须保留
+        input.jump_host_id = Some(gateway);
+        db::save_host(&source, &input).unwrap();
+        assert!(db::delete_host(&source, gateway).is_err());
+        let json = build_backup_json(&source, &vault, false).unwrap();
+        let mut bundle: BackupBundle = serde_json::from_str(&json).unwrap();
+        bundle.hosts.sort_by_key(|h| h.jump_host_id.is_none());
+        let json = serde_json::to_string(&bundle).unwrap();
+        assert_eq!(
+            import_backup_json(&mut target, &vault, &json)
+                .unwrap()
+                .hosts_added,
+            2
+        );
+        let local = db::find_host(&target, "gateway", 22, "root", None)
+            .unwrap()
+            .unwrap();
+        assert_ne!(gateway, local);
+        assert!(db::find_host(&target, "app", 22, "root", Some(local))
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            import_backup_json(&mut target, &vault, &json)
+                .unwrap()
+                .hosts_added,
+            0
+        );
+        bundle.hosts[0].jump_host_id = Some(999);
+        bundle.hosts[1].hostname = "other".into();
+        let invalid = serde_json::to_string(&bundle).unwrap();
+        assert!(import_backup_json(&mut source, &vault, &invalid).is_err());
+        assert_eq!(db::list_hosts(&source).unwrap().len(), 2);
+    }
 
     #[test]
     fn parses_linux_monitor_sample() {
@@ -757,7 +1021,10 @@ mod tests {
         let sum2 = import_backup_json(&mut conn2, &vs, &json_full).unwrap();
         assert_eq!(sum2.hosts_added, 1);
         assert_eq!(sum2.snippets_added, 1);
-        assert_eq!(db::get_secret(&conn2, 1).unwrap().as_deref(), Some("pw-123"));
+        assert_eq!(
+            db::get_secret(&conn2, 1).unwrap().as_deref(),
+            Some("pw-123")
+        );
 
         drop(conn);
         drop(conn2);

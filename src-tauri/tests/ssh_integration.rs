@@ -24,6 +24,8 @@ const TEST_PASS: &str = "correct-pass-123";
 
 #[derive(Clone)]
 struct TestServer {
+    port: u16,
+    forwarded: Option<ChannelId>,
     events: Arc<Mutex<Vec<&'static str>>>,
 }
 
@@ -55,6 +57,29 @@ impl server::Handler for TestServer {
         _session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host: &str,
+        port: u32,
+        _origin: &str,
+        _origin_port: u32,
+        reply: server::ChannelOpenHandle,
+        _session: &mut ServerSession,
+    ) -> Result<(), Self::Error> {
+        // 测试隧道只允许回连此测试服务器。
+        assert_eq!((host, port), ("127.0.0.1", self.port as u32));
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.unwrap();
+        self.forwarded = Some(channel.id());
+        self.events.lock().await.push("direct-tcpip");
+        reply.accept().await;
+        tokio::spawn(async move {
+            let mut stream = channel.into_stream();
+            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+        });
         Ok(())
     }
 
@@ -90,6 +115,7 @@ impl server::Handler for TestServer {
         data: &[u8],
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
+        if self.forwarded == Some(channel) { return Ok(()); }
         let mut echo = b"ECHO:".to_vec();
         echo.extend_from_slice(data);
         session.data(channel, echo)?;
@@ -125,7 +151,7 @@ impl TestRig {
         let events_for_task = events.clone();
 
         tokio::spawn(async move {
-            let mut sh = TestServer { events: events_for_task };
+            let mut sh = TestServer { events: events_for_task, port, forwarded: None };
             let server = sh.run_on_socket(config, &socket);
             let _ = server.await;
         });
@@ -180,6 +206,33 @@ impl TestRig {
 }
 
 /* ---------- 用例 ---------- */
+
+#[tokio::test]
+async fn saved_host_connects_through_two_jumps() {
+    use termix_lib::{db, extras, vault};
+    let rig = TestRig::start().await;
+    let mut jump_host_id = None;
+    {
+        let conn = rig.db.lock().unwrap();
+        for label in ["gateway", "middle", "target"] {
+            let id = db::save_host(&conn, &db::HostInput {
+                id: None, label: label.into(), hostname: "127.0.0.1".into(),
+                username: TEST_USER.into(), port: rig.port, group_name: "test".into(),
+                auth_type: "password".into(), secret: None, key_path: None, jump_host_id,
+            }).unwrap();
+            db::set_secret(&conn, id, TEST_PASS).unwrap();
+            jump_host_id = Some(id);
+        }
+    }
+    let vault = vault::VaultState::default();
+    let (handle, keepers) = tokio::time::timeout(Duration::from_secs(10),
+        extras::connect_saved_handle(&rig.db, &vault, jump_host_id.unwrap()))
+        .await.unwrap().unwrap();
+    assert_eq!(keepers.len(), 2);
+    assert_eq!(rig.events.lock().await.iter().filter(|&&e| e == "direct-tcpip").count(), 2);
+    let _pty = SshSession::open_pty_on_handle(handle, None).await.unwrap();
+    rig.cleanup();
+}
 
 /// 1. 密码认证 + PTY + shell + 数据回显 + resize；2. TOFU 首次记录 + 二次放行。
 #[tokio::test]

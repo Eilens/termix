@@ -226,6 +226,7 @@ function switchView(name) {
 
   if (name === 'hosts') refreshHosts();
   if (name === 'sftp') prepareSftpHosts();
+  else invalidateSftp();
   if (name === 'keychain') refreshKeychain();
   if (name === 'forwarding') refreshPortForwards();
   if (name === 'snippets') refreshSnippets();
@@ -236,8 +237,6 @@ function switchView(name) {
     refreshQuickCmdBar();
     syncTermSidebarState();
     syncReconnectBanner();
-    syncBroadcastUI();
-    syncMonitorUI();
     applySplitLayout();
     requestAnimationFrame(() => {
       paneIds.forEach(pid => { const ps = sessions.get(pid); if (ps) ps.fit.fit(); });
@@ -356,9 +355,10 @@ function makeSessionDom(name) {
       term.clearSelection();
       showToast('已复制选中文本', 'info');
     } else {
+      const source = activeSessionId;
       const text = await readClipboardText();
-      if (text && activeSessionId) {
-        sendTerminalInput(activeSessionId, text);
+      if (text && source === activeSessionId && sessions.get(source)?.term === term) {
+        sendTerminalInput(source, text);
       }
     }
   });
@@ -541,6 +541,8 @@ function applySplitLayout() {
   });
 
   syncWorkspaceTab();
+  syncMonitorUI();
+  syncBroadcastUI();
 
   if (inTerm) {
     paneIds.forEach(pid => {
@@ -580,9 +582,6 @@ function activateSession(id) {
     paneIds = [id];
   }
   switchView('term');
-  applySplitLayout();
-  syncReconnectBanner();
-  syncMonitorUI();
 }
 
 async function closeSession(id) {
@@ -591,6 +590,7 @@ async function closeSession(id) {
   paneIds = paneIds.filter(pid => pid !== id);
   try { await invoke('ssh_disconnect', { id }); } catch (e) {}
   destroySessionDom(id);
+  if (!sessions.size) broadcastEnabled = false;
   syncBroadcastUI();
   syncReconnectBanner();
   syncMonitorUI();
@@ -621,7 +621,7 @@ async function duplicateSession(id) {
   }
   if (m.kind === 'quick' && m.host && m.auth) {
     return establishConnect(
-      connId => invoke('ssh_connect', { host: m.host, port: m.port || 22, username: m.username || 'root', auth: m.auth, connId }),
+      connId => invoke('ssh_connect', { host: m.host, port: m.port || 22, username: m.username || 'root', auth: m.auth, jumpHostId: m.jumpHostId ?? null, connId }),
       s.name,
       m,
       {
@@ -756,6 +756,7 @@ function destroySessionDom(id) {
   if (!s) return;
   try { s.unlistenData?.(); } catch (e) {}
   try { s.unlistenClosed?.(); } catch (e) {}
+  s.highlights?.dispose();
   s.term.dispose();
   s.holder.remove();
   s.tabEl.remove();
@@ -1026,20 +1027,16 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
       if (!sess.disconnected) invoke('ssh_resize', { id, cols, rows });
     });
 
-    sess.utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+    sess.highlights = installHighlights(sess.term);
     sess.unlistenData = await listen(`ssh-data-${id}`, ev => {
-      const rawBytes = fromBase64(ev.payload);
-      if (highlightEnabled) {
-        // 使用流式 TextDecoder，防止中文等多字节 UTF-8 字符被拆包截断成乱码
-        const text = sess.utf8Decoder.decode(rawBytes, { stream: true });
-        sess.term.write(highlightAnsiSafe(text));
-      } else {
-        sess.term.write(rawBytes);
-      }
+      // xterm 负责跨包 UTF-8 和 ANSI 解析，高亮只读已解析的缓冲区。
+      sess.term.write(fromBase64(ev.payload));
     });
     sess.unlistenClosed = await listen(`ssh-closed-${id}`, () => {
       if (sess.manualClose || sess.disconnected) return;
       sess.disconnected = true;
+      sess.term.options.disableStdin = true;
+      syncMonitorUI();
       sess.tabEl.querySelector('.dot')?.classList.add('disconnected');
       sess.term.writeln('\r\n\x1b[33m[连接已断开 — 已保留历史输出，可点击下方「重新连接」]\x1b[0m');
       syncBroadcastUI();
@@ -1061,6 +1058,9 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
     sess.holder.addEventListener('mousedown', () => {
       if (paneIds.length > 1 && paneIds.includes(id) && activeSessionId !== id) {
         activeSessionId = id;
+        syncMonitorUI();
+        syncReconnectBanner();
+        syncBroadcastUI();
         sessions.forEach((sv, sid) => sv.holder.classList.toggle('split-focused', sid === activeSessionId));
       }
     });
@@ -1266,7 +1266,7 @@ $('btn-term-snippets').addEventListener('click', async () => {
 $('btn-close-drawer').addEventListener('click', () => { $('snippet-drawer').hidden = true; });
 
 function sendToActiveTerminal(text) {
-  if (!activeSessionId || !sessions.has(activeSessionId)) {
+  if (!activeSessionId || !sessions.has(activeSessionId) || sessions.get(activeSessionId).disconnected) {
     showToast('当前没有活动终端会话');
     return false;
   }
@@ -1703,6 +1703,9 @@ function populateJumpHostSelect(excludeId, selectedId) {
     const selected = selectedId != null && h.id === selectedId ? ' selected' : '';
     opts.push(`<option value="${h.id}"${selected}>${escapeHtml(label)} (${escapeHtml(h.hostname)}:${h.port})</option>`);
   });
+  if (selectedId != null && !allHosts.some(h => h.id === selectedId && h.id !== excludeId)) {
+    opts.push(`<option value="${selectedId}" selected>跳板机 #${selectedId} 不可用，请重新选择</option>`);
+  }
   sel.innerHTML = opts.join('');
 }
 
@@ -1839,10 +1842,11 @@ async function doModalConnect() {
       ? { type: 'password', password: typedPassword }
       : { type: 'key', key_path: $('f-keypath').value.trim() };
     const port = parseInt($('f-port').value, 10) || 22;
+    const jumpHostId = readModalInput().jump_host_id;
     await establishConnect(
-      connId => invoke('ssh_connect', { host: hostname, port, username, auth, connId }),
+      connId => invoke('ssh_connect', { host: hostname, port, username, auth, jumpHostId, connId }),
       `${username}@${hostname}`,
-      { kind: 'quick', host: hostname, port, username, auth },
+      { kind: 'quick', host: hostname, port, username, auth, jumpHostId },
       {
         subtitle: `SSH ${username}@${hostname}:${port}`,
         icon: pickHostIcon({ label: hostname, hostname }),
@@ -2008,14 +2012,29 @@ $('btn-search-connect').addEventListener('click', () => {
 $('search-input').addEventListener('keydown', e => { if (e.key === 'Enter') $('btn-search-connect').click(); });
 $('search-input').addEventListener('input', renderHostsView);
 
-/* ================= SFTP 文件浏览（基于 SSH exec） ================= */
+/* ================= SFTP 文件浏览 ================= */
 let sftpSelectedHostId = null;
+let sftpRevision = 0;
+let sftpDirectory = null;
+
+function invalidateSftp() {
+  sftpDirectory = null;
+  return ++sftpRevision;
+}
+
+function currentDirectory(dir) {
+  return !!dir && dir === sftpDirectory &&
+    dir.hostId === Number($('sftp-host-select').value) && dir.path === $('sftp-path').value;
+}
 
 async function prepareSftpHosts() {
+  const revision = invalidateSftp();
   if (!allHosts.length) {
     try { allHosts = await invoke('host_list'); } catch (e) {}
   }
+  if (revision !== sftpRevision) return;
   const sel = $('sftp-host-select');
+  const oldHostId = Number(sel.value);
   sel.innerHTML = '';
   if (!allHosts.length) {
     sel.innerHTML = '<option value="">暂无主机</option>';
@@ -2034,7 +2053,7 @@ async function prepareSftpHosts() {
     sftpSelectedHostId = allHosts[0].id;
     sel.value = sftpSelectedHostId;
   }
-  await sftpLoadDir($('sftp-path').value || '/');
+  await sftpLoadDir(oldHostId === sftpSelectedHostId ? $('sftp-path').value : '/');
 }
 
 function formatBytes(n) {
@@ -2045,18 +2064,24 @@ function formatBytes(n) {
 }
 
 async function sftpLoadDir(dir) {
+  const revision = invalidateSftp();
   const hostId = parseInt($('sftp-host-select').value, 10);
   if (!hostId) return;
   sftpSelectedHostId = hostId;
-  const target = (dir || '/').trim() || '/';
+  const target = dir || '/';
+  const pending = () => revision === sftpRevision && Number($('sftp-host-select').value) === hostId;
   $('sftp-path').value = target;
   $('sftp-status').textContent = `正在通过 SFTP 读取 ${target} …`;
   const tbody = $('sftp-tbody');
   tbody.innerHTML = '';
   try {
     const res = await invoke('sftp_list', { hostId, path: target });
+    if (!pending()) return;
     const resolved = res.path || target;
     const entries = res.entries || [];
+    const listing = { hostId, path: resolved, names: new Set(entries.map(e => e.name)) };
+    sftpDirectory = listing;
+    const current = () => currentDirectory(listing);
     $('sftp-path').value = resolved;
     $('sftp-status').textContent = `共 ${entries.length} 项（russh-sftp 协议，支持拖拽文件上传）`;
     if (!entries.length) {
@@ -2066,6 +2091,11 @@ async function sftpLoadDir(dir) {
     entries.forEach(en => {
       const fullPath = (resolved === '/' ? '' : resolved.replace(/\/+$/, '')) + '/' + en.name;
       const tr = document.createElement('tr');
+      tr.addEventListener('click', e => {
+        if (current()) return;
+        e.stopImmediatePropagation();
+        showToast('目录已变化，请刷新后重试');
+      }, true);
       tr.innerHTML =
         `<td><span class="${en.is_dir ? 'sftp-name-dir' : 'sftp-name-file'}">${en.is_dir ? '📁 ' : '📄 '}${escapeHtml(en.name)}</span></td>` +
         `<td class="mono">${escapeHtml(en.perm)}</td>` +
@@ -2092,12 +2122,13 @@ async function sftpLoadDir(dir) {
       tr.querySelector('.act-rn')?.addEventListener('click', () => {
         openSubModal(
           `重命名 · ${en.name}`,
-          `<label>新名称<input id="sm-rename" type="text" value="${escapeHtml(en.name)}"></label>`,
+          `<label>新名称<input id="sm-rename" type="text"></label>`,
           '重命名',
           async () => {
-            const nextName = $('sm-rename')?.value.trim();
+            if (!current()) return closeSubModal();
+            const nextName = $('sm-rename')?.value;
             if (!nextName || nextName === en.name) { closeSubModal(); return; }
-            if (nextName.includes('/') || nextName.includes('\\')) {
+            if (nextName === '.' || nextName === '..' || nextName.includes('/') || nextName.includes('\\')) {
               showToast('名称不能包含 / 或 \\');
               return;
             }
@@ -2106,22 +2137,26 @@ async function sftpLoadDir(dir) {
               await invoke('sftp_rename', { hostId, oldPath: fullPath, newPath });
               closeSubModal();
               showToast('已重命名', 'info');
-              sftpLoadDir(resolved);
+              if (current()) sftpLoadDir(resolved);
             } catch (err) { showToast(`重命名失败: ${err}`); }
           }
         );
+        $('sm-rename').value = en.name;
       });
       tr.querySelector('.act-rm').addEventListener('click', async () => {
-        if (!await showConfirm({ title: en.is_dir ? '删除目录' : '删除文件', message: `确定删除远程路径：\n${fullPath}`, confirmText: '删除' })) return;
+        if (!await showConfirm({ title: en.is_dir ? '删除目录' : '删除文件', message: `确定从 ${$('sftp-host-select').selectedOptions[0].textContent} 删除以下路径？\n${JSON.stringify(fullPath)}`, confirmText: '删除' })) return;
+        if (!current()) return;
         try {
           await invoke('sftp_remove', { hostId, path: fullPath, isDir: !!en.is_dir });
           showToast('已删除', 'info');
-          sftpLoadDir(resolved);
+          if (current()) sftpLoadDir(resolved);
         } catch (err) { showToast(`删除失败: ${err}`); }
       });
       tbody.appendChild(tr);
     });
   } catch (err) {
+    if (!pending()) return;
+    sftpDirectory = null;
     $('sftp-status').textContent = `读取失败: ${err}`;
     tbody.innerHTML = `<tr><td colspan="5" style="color:#f87171;padding:18px">${escapeHtml(err)}</td></tr>`;
   }
@@ -2129,36 +2164,49 @@ async function sftpLoadDir(dir) {
 
 async function sftpPreviewFile(hostId, fullPath, name) {
   openSubModal(`预览 · ${name}`, '<div style="color:#8c96ad;font-size:12px">正在通过 SFTP 读取前 64KB …</div>', null, null);
+  const preview = $('sub-modal-body').firstElementChild;
   try {
     const out = await invoke('sftp_read_preview', { hostId, path: fullPath });
+    if (!preview.isConnected) return;
     $('sub-modal-body').innerHTML = `<textarea readonly style="width:100%;min-height:260px">${escapeHtml(out)}</textarea>`;
   } catch (err) {
+    if (!preview.isConnected) return;
     $('sub-modal-body').innerHTML = `<div style="color:#f87171">${escapeHtml(err)}</div>`;
   }
 }
 
-async function sftpUploadBrowserFiles(fileList) {
-  const hostId = parseInt($('sftp-host-select').value, 10);
-  if (!hostId || !fileList?.length) return;
-  const remoteDir = $('sftp-path').value.trim() || '/';
-  for (const file of fileList) {
+async function sftpUploadBrowserFiles(fileList, dir = sftpDirectory) {
+  if (!fileList?.length) return;
+  if (!currentDirectory(dir)) return showToast('请先打开目标目录');
+  const { hostId, path: remoteDir, names } = dir;
+  for (const file of Array.from(fileList)) {
+    if (!currentDirectory(dir)) return;
+    if (file.size > 64 * 1024 * 1024) {
+      showToast('单文件上传暂限制 64 MiB 以内');
+      continue;
+    }
+    const overwrite = names.has(file.name);
+    if (overwrite && !await showConfirm({
+      title: '覆盖远程文件',
+      message: `${$('sftp-host-select').selectedOptions[0].textContent}\n${remoteDir}/${file.name} 已存在，确认替换？`,
+      confirmText: '覆盖',
+    })) continue;
+    if (!currentDirectory(dir)) return;
     showToast(`正在上传 ${file.name} (${formatBytes(file.size)}) …`, 'info');
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
-      await invoke('sftp_upload', {
-        hostId,
-        remoteDir,
-        filename: file.name,
-        dataB64: toBase64(buf),
-      });
+      if (!currentDirectory(dir)) return;
+      await invoke('sftp_upload', { hostId, remoteDir, filename: file.name, dataB64: toBase64(buf), overwrite });
+      names.add(file.name);
       showToast(`已上传：${file.name}`, 'info');
     } catch (err) {
       showToast(`上传 ${file.name} 失败: ${err}`);
     }
   }
-  sftpLoadDir(remoteDir);
+  if (currentDirectory(dir)) sftpLoadDir(remoteDir);
 }
 
+$('sftp-path').addEventListener('input', invalidateSftp);
 $('sftp-host-select').addEventListener('change', () => sftpLoadDir('/'));
 $('sftp-refresh').addEventListener('click', () => sftpLoadDir($('sftp-path').value));
 $('sftp-go').addEventListener('click', () => sftpLoadDir($('sftp-path').value));
@@ -2169,9 +2217,14 @@ $('sftp-up').addEventListener('click', () => {
   const idx = cur.lastIndexOf('/');
   sftpLoadDir(idx <= 0 ? '/' : cur.slice(0, idx));
 });
-$('sftp-upload')?.addEventListener('click', () => $('sftp-file-input')?.click());
+let uploadDirectory = null;
+$('sftp-upload')?.addEventListener('click', () => {
+  uploadDirectory = sftpDirectory;
+  if (!currentDirectory(uploadDirectory)) return showToast('请先打开目标目录');
+  $('sftp-file-input')?.click();
+});
 $('sftp-file-input')?.addEventListener('change', async e => {
-  await sftpUploadBrowserFiles(e.target.files);
+  await sftpUploadBrowserFiles(e.target.files, uploadDirectory);
   e.target.value = '';
 });
 (() => {
@@ -2186,17 +2239,19 @@ $('sftp-file-input')?.addEventListener('change', async e => {
   });
 })();
 $('sftp-mkdir').addEventListener('click', () => {
-  const hostId = parseInt($('sftp-host-select').value, 10);
-  if (!hostId) return;
+  const dir = sftpDirectory;
+  if (!currentDirectory(dir)) return showToast('请先打开目标目录');
+  const { hostId } = dir;
   const cur = $('sftp-path').value.replace(/\/+$/, '');
   openSubModal('新建文件夹', '<label>文件夹名称<input id="sm-dir" type="text" placeholder="new-folder"></label>', '创建', async () => {
-    const name = $('sm-dir').value.trim();
-    if (!name) return;
+    if (!currentDirectory(dir)) return closeSubModal();
+    const name = $('sm-dir').value;
+    if (!name || name === '.' || name === '..' || /[\\/]/.test(name)) return showToast('文件夹名称无效');
     const full = (cur || '') + '/' + name;
     try {
       await invoke('sftp_mkdir', { hostId, path: full });
       closeSubModal();
-      sftpLoadDir($('sftp-path').value);
+      if (currentDirectory(dir)) sftpLoadDir(dir.path);
     } catch (err) { showToast(`创建失败: ${err}`); }
   });
 });
@@ -3505,8 +3560,9 @@ document.addEventListener('keydown', async e => {
   }
   else if (match('pasteTerm') && activeSessionId && $('term-view').classList.contains('active')) {
     e.preventDefault();
+    const source = activeSessionId;
     const text = await readClipboardText();
-    if (text) sendTerminalInput(activeSessionId, text);
+    if (text && source === activeSessionId) sendTerminalInput(source, text);
   }
 }, true);
 
@@ -3728,11 +3784,13 @@ $('ts-history-refresh')?.addEventListener('click', renderTermSidebarHistory);
 let broadcastEnabled = false;
 
 function getBroadcastTargets(sourceId) {
+  const source = sessions.get(sourceId);
+  if (!source || source.disconnected || source.manualClose) return [];
   if (!broadcastEnabled) return [sourceId];
   const pool = paneIds.length > 1 ? paneIds : [...sessions.keys()];
   const live = pool.filter(sid => {
     const sv = sessions.get(sid);
-    return sv && !sv.disconnected;
+    return sv && !sv.disconnected && !sv.manualClose;
   });
   return live.length ? live : [sourceId];
 }
@@ -3994,28 +4052,84 @@ $('btn-import-ssh-config')?.addEventListener('click', async () => {
 
 /* ================= 关键词高亮 / 实时服务器监控 / JSON 备份 ================= */
 let highlightEnabled = false;
-const ANSI_SPLIT_RE = /(\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 const KW_ERR_RE = /\b(ERROR|FATAL|CRITICAL|Exception|Traceback|FAILED|PANIC)\b/g;
 const KW_WARN_RE = /\b(WARN|WARNING|DEPRECATED|TIMEOUT)\b/g;
 const KW_OK_RE = /\b(SUCCESS|PASSED|ACTIVE|READY|OK)\b/g;
 const KW_IP_RE = /\b((?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3})\b/g;
 
-function highlightAnsiSafe(text) {
-  return text
-    .split(ANSI_SPLIT_RE)
-    .map((part, idx) => {
-      // 奇数索引为 ANSI 转义序列，原样保留，绝不破坏 Vim/htop/配色输出
-      if (idx % 2 === 1) return part;
-      return part
-        .replace(KW_IP_RE, '\x1b[36m$1\x1b[0m')
-        .replace(KW_ERR_RE, '\x1b[1;31m$1\x1b[0m')
-        .replace(KW_WARN_RE, '\x1b[33m$1\x1b[0m')
-        .replace(KW_OK_RE, '\x1b[32m$1\x1b[0m');
-    })
-    .join('');
+const highlightRules = [
+  [KW_ERR_RE, '#f87171'], [KW_WARN_RE, '#fbbf24'],
+  [KW_OK_RE, '#34d399'], [KW_IP_RE, '#22d3ee'],
+];
+
+// 只装饰可见的普通缓冲区，跳过应用程序已着色的单元格。
+function installHighlights(term) {
+  let frame = null;
+  let markers = new Map();
+  function render() {
+    frame = null;
+    const buffer = term.buffer.active;
+    const next = new Map();
+    if (highlightEnabled && buffer.type === 'normal') {
+      for (let y = buffer.viewportY; y < buffer.viewportY + term.rows; y++) {
+        const line = buffer.getLine(y);
+        if (!line) continue;
+        const text = line.translateToString(true);
+        let columns;
+        for (const [pattern, foregroundColor] of highlightRules) {
+          for (const match of text.matchAll(pattern)) {
+            // JS 下标按 UTF-16 计数，终端列需要考虑中文宽字符和组合字符。
+            if (!columns) {
+              columns = [];
+              for (let col = 0; col < line.length && columns.length < text.length; col++) {
+                const cell = line.getCell(col);
+                if (!cell?.getWidth()) continue;
+                const count = cell.getChars().length || 1;
+                for (let i = 0; i < count; i++) columns.push(col);
+              }
+            }
+            const x = columns[match.index];
+            const width = match[0].length;
+            if (x == null || columns[match.index + width - 1] !== x + width - 1) continue;
+            let plain = true;
+            for (let i = x; i < x + width; i++) {
+              if (!line.getCell(i)?.isAttributeDefault()) { plain = false; break; }
+            }
+            if (!plain) continue;
+            const key = [y, x, width, foregroundColor].join('/');
+            let marker = markers.get(key);
+            if (!marker || marker.isDisposed || marker.line !== y) {
+              marker = term.registerMarker(y - buffer.baseY - buffer.cursorY);
+              if (!marker) continue;
+              term.registerDecoration({ marker, x, width, foregroundColor });
+            }
+            next.set(key, marker);
+          }
+        }
+      }
+    }
+    for (const [key, marker] of markers) {
+      if (next.get(key) !== marker) marker.dispose();
+    }
+    markers = next;
+  }
+  function schedule() {
+    if (frame == null && (highlightEnabled || markers.size)) frame = requestAnimationFrame(render);
+  }
+  const listeners = [term.onWriteParsed(schedule), term.onResize(schedule), term.onScroll(schedule)];
+  return {
+    schedule,
+    dispose() {
+      listeners.forEach(listener => listener.dispose());
+      if (frame != null) cancelAnimationFrame(frame);
+      for (const marker of markers.values()) marker.dispose();
+      markers.clear();
+    },
+  };
 }
 
 function syncHighlightUI() {
+  sessions.forEach(s => s.highlights?.schedule());
   $('btn-term-highlight')?.classList.toggle('active', highlightEnabled);
 }
 $('btn-term-highlight')?.addEventListener('click', () => {
@@ -4030,7 +4144,17 @@ let monitorEnabled = false;
 let monitorTimer = null;
 let monitorPrevSample = null;
 let monitorPrevTs = 0;
-let monitorBusy = false;
+let monitorRun = null;
+
+function resetMonitor() {
+  monitorPrevSample = null;
+  monitorPrevTs = 0;
+  for (const metric of ['cpu', 'mem', 'disk', 'load', 'net', 'up']) {
+    const el = $('mon-' + metric + '-val');
+    if (el) el.textContent = '--';
+    setMonBar('mon-' + metric + '-bar', 0);
+  }
+}
 
 function stopMonitorTimer() {
   if (monitorTimer) {
@@ -4062,15 +4186,13 @@ function fmtRate(bps) {
   return `${(bps / 1048576).toFixed(1)}M/s`;
 }
 
-async function pollMonitorOnce() {
-  if (!monitorEnabled || monitorBusy) return;
-  const sess = activeSessionId ? sessions.get(activeSessionId) : null;
-  const hostId = sess?.meta?.host?.id;
-  if (!sess || sess.disconnected || !hostId || sess.meta?.interactiveOnly) return;
-  monitorBusy = true;
+async function pollMonitorOnce(run) {
+  if (run !== monitorRun || run.busy || run.sessionId !== activeSessionId) return;
+  run.busy = true;
   try {
-    const s = await invoke('monitor_sample', { hostId });
-    if (!s) return;
+    const s = await invoke('monitor_sample', { sessionId: run.sessionId });
+    if (run !== monitorRun || run.sessionId !== activeSessionId) return;
+    if (!s) return resetMonitor();
     const now = Date.now();
     if (monitorPrevSample && monitorPrevTs > 0) {
       const dt = Math.max(0.5, (now - monitorPrevTs) / 1000);
@@ -4097,9 +4219,9 @@ async function pollMonitorOnce() {
     monitorPrevSample = s;
     monitorPrevTs = now;
   } catch (e) {
-    // 静默忽略单次采样失败，避免刷屏打扰终端输入
+    if (run === monitorRun) resetMonitor();
   } finally {
-    monitorBusy = false;
+    run.busy = false;
   }
 }
 
@@ -4107,19 +4229,25 @@ function syncMonitorUI() {
   const bar = $('monitor-bar');
   const btn = $('btn-term-monitor');
   const sess = activeSessionId ? sessions.get(activeSessionId) : null;
-  const supported = !!(sess && sess.meta?.kind === 'saved' && sess.meta?.host?.id && !sess.meta?.interactiveOnly);
+  const supported = !!(sess && !sess.disconnected && !sess.manualClose && sess.meta?.kind === 'saved' && sess.meta?.host?.id && !sess.meta?.interactiveOnly);
   if (btn) {
     btn.classList.toggle('active', monitorEnabled && supported);
     btn.disabled = !supported;
     btn.title = supported ? '开关实时服务器监控条（CPU/内存/磁盘/网速）' : '仅对已保存主机 SSH 会话可用（堡垒机仅交互模式自动禁用）';
   }
-  if (bar) bar.hidden = !(monitorEnabled && supported && $('term-view')?.classList.contains('active'));
+  const sessionId = monitorEnabled && supported && $('term-view')?.classList.contains('active')
+    ? activeSessionId : null;
+  if (bar) bar.hidden = !sessionId;
+  if ((monitorRun?.sessionId ?? null) === sessionId) return;
   stopMonitorTimer();
-  if (monitorEnabled && supported && $('term-view')?.classList.contains('active')) {
-    monitorPrevSample = null;
-    monitorPrevTs = 0;
-    pollMonitorOnce();
-    monitorTimer = setInterval(pollMonitorOnce, 3000);
+  monitorRun = null;
+  resetMonitor();
+  requestAnimationFrame(() => paneIds.forEach(id => sessions.get(id)?.fit.fit()));
+  if (sessionId) {
+    const run = { sessionId, busy: false };
+    monitorRun = run;
+    pollMonitorOnce(run);
+    monitorTimer = setInterval(() => pollMonitorOnce(run), 3000);
   }
 }
 

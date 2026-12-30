@@ -191,16 +191,17 @@ pub fn get_host(conn: &Connection, id: i64) -> Result<Option<HostRecord>, String
     .map_err(|e| format!("查询主机失败: {e}"))
 }
 
-/// 按 地址+端口+用户名 查找主机（快速连接去重用）。
+/// 相同地址经不同跳板机可指向不同主机。
 pub fn find_host(
     conn: &Connection,
     hostname: &str,
     port: u16,
     username: &str,
+    jump_host_id: Option<i64>,
 ) -> Result<Option<i64>, String> {
     conn.query_row(
-        "SELECT id FROM hosts WHERE hostname = ?1 AND port = ?2 AND username = ?3",
-        params![hostname, port, username],
+        "SELECT id FROM hosts WHERE hostname = ?1 AND port = ?2 AND username = ?3 AND jump_host_id IS ?4",
+        params![hostname, port, username, jump_host_id],
         |row| row.get(0),
     )
     .optional()
@@ -256,6 +257,13 @@ pub fn save_host(conn: &Connection, input: &HostInput) -> Result<i64, String> {
 
 /// 删除主机并级联清理其关联的端口转发规则，返回被删除的转发规则 ID 列表。
 pub fn delete_host(conn: &Connection, id: i64) -> Result<Vec<i64>, String> {
+    let referenced: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hosts WHERE jump_host_id = ?1 AND id <> ?1)",
+        params![id], |row| row.get(0),
+    ).map_err(|e| format!("查询跳板机引用失败: {e}"))?;
+    if referenced {
+        return Err("其他主机仍在使用此跳板机，请先修改关联配置".into());
+    }
     let pf_ids: Vec<i64> = {
         let mut stmt = conn
             .prepare("SELECT id FROM port_forwards WHERE host_id = ?1")

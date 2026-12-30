@@ -1,163 +1,119 @@
 # Termix
 
-用 Rust 构建的跨平台 SSH 终端客户端（原名 Termius Lite）：桌面终端 + 主机管理，支持 Windows 与 macOS。
+Termix（原名 Termius Lite）是适用于 Windows、macOS 和 Linux 的桌面 SSH 客户端。你可以在同一个窗口管理主机、并排操作多个终端、通过跳板机连接内网、传输文件和查看 Linux 服务器指标。
 
-- **技术栈**：Tauri 2 + russh 0.66 + xterm.js 5.5 + rusqlite（内嵌 SQLite）+ keyring（系统凭据管理器）
-- **前端**：纯原生 HTML/CSS/JS，零外部 JS 依赖，xterm 以本地文件引入
+[下载与版本记录](https://github.com/Eilens/termix/releases) · [快速上手](#快速上手) · [备份与迁移](#备份与迁移) · [从源码运行](#从源码运行) · [测试](#测试)
 
-## M1 功能（已完成）
+> **首次使用前请留意凭据存储。** 主密码加密默认关闭，保存的密码和私钥口令会以明文写入本机 SQLite 数据库。快速连接新主机成功后，Termix 也会尝试保存主机和登录密码。如需加密，请先打开「设置 → 安全与凭据加密 → 启用加密」。
 
-- SSH 密码 / 私钥（含带口令私钥）认证
-- PTY 交互式终端（xterm.js 渲染，支持 256 色、窗口自适应 resize）
-- 多会话并发连接、会话列表管理
+## 快速上手
 
-## M2 功能（本次新增）
+1. 在「主机」页点击「新建主机」，填写地址、端口和用户名，选择密码或本地私钥。端口默认为 `22`，用户名留空时使用 `root`。
+2. 点击「保存」建立主机条目，再从主机簿连接。也可以直接点击「连接」，或在搜索栏输入 `user@hostname:port` 快速连接。
+3. 连接后，在终端底部使用「查找」「导出」「清屏」等工具。要传文件，切换到「SFTP」并选择已保存的主机。
+4. 要使用本机命令行，点击主机页的「终端」。Windows 默认使用 PowerShell，macOS 默认使用 zsh，Linux 默认使用 bash。可在设置中切换 Shell。
 
-| 功能 | 说明 |
+**从 OpenSSH 导入。** 点击「主机 → 导入 Config」，预览本机 `~/.ssh/config`，勾选条目后导入「SSH Config」分组。导入器读取 `Host`、`HostName`、`User`、`Port` 和每个条目的首个 `IdentityFile`，跳过通配符和否定别名。已有的地址、端口、用户名组合默认不勾选。`Include`、`Match` 条件和 `ProxyJump` 不会自动应用，连接前请核对用户名和跳板机。
+
+## 终端与会话
+
+| 操作 | 用法 |
 | --- | --- |
-| 主机簿 | SQLite 存储（`%APPDATA%\com.termix.app\hosts.db`，自动迁移旧版 `com.termius.lite` 数据），支持备注名、分组、编辑、删除 |
-| 凭据安全 | 密码 / 私钥口令写入 **Windows 凭据管理器**（系统钥匙串），不落数据库、不回传前端；编辑时留空 = 不修改 |
-| known_hosts 校验 | TOFU 模式：首次连接记录服务器公钥指纹（SHA256）；指纹变化即拒绝连接并提示原/新指纹，防中间人 |
-| 一键连接 | 主机簿条目一键发起连接，凭据由后端直接从钥匙串读取 |
-| 会话安全 | 空闲 600 秒无数据时断开提示（russh inactivity_timeout） |
+| 分屏 | 将会话标签拖到终端区域，或使用分屏菜单。支持左右、上下和网格布局。 |
+| 广播输入 | 点击「广播」后，键入和粘贴会发往所有已连接的会话，分屏时限于可见窗格。按钮显示目标数量。断线或正在关闭的会话不能发起广播。 |
+| 断线重连 | 意外断线时保留原标签和历史输出。需要留存时先导出日志，再点击「重新连接」。堡垒机一次性会话需从堡垒机重新发起。 |
+| 查找与日志 | 「查找」支持区分大小写，按 `Enter` 或 `Shift+Enter` 前后跳转。「导出」将当前缓冲区中仍保留的文本写入下载目录的 `.log` 文件。 |
+| 关键词高亮 | 「高亮」标出错误、警告、成功状态及 IPv4 地址。使用 xterm.js 的装饰层，跳过已有样式的单元格和备用屏幕。 |
+| 服务器监控 | 从主机簿打开 Linux SSH 会话后点击「监控」。每 3 秒通过当前连接采样 CPU、内存、根分区、负载、网络和运行时间。CPU 和网速需要两次采样。 |
+| 命令片段 | 在「命令片段」中按组保存常用命令，在终端通过快捷命令栏或 Snippets 抽屉调用。 |
 
-## 运行
+监控默认关闭，需要服务器允许额外的 SSH `exec` 通道并提供 Linux `/proc` 数据。本地终端、快速连接和堡垒机拉起的会话不显示监控。切换会话会重新采样，离开终端页或关闭监控会停止轮询。
+
+### 默认快捷键
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `Ctrl+Shift+N` | 新建主机 |
+| `Ctrl+Shift+F` | 在终端中查找输出，在其他页面搜索主机 |
+| `Ctrl+1` 至 `Ctrl+5` | 依次打开主机、SFTP、密钥链、端口转发、命令片段 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换到下一个或上一个会话 |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | 复制选中内容或粘贴 |
+| `Ctrl+Shift+S` | 展开或收起命令片段抽屉 |
+| `Ctrl+Shift+W` | 关闭当前会话 |
+| `Ctrl+,` | 打开设置，可自定义快捷键、主题、字体和滚动缓冲区 |
+
+## 跳板机与端口转发
+
+**多层跳板机。** 先保存最外层跳板机 A，再编辑主机 B，将「跳板机（可选 ProxyJump）」设为 A。如果目标 C 只能通过 B 访问，在 C 的配置中选择 B。连接 C 时，Termix 会依次经过 A 和 B。最多允许 5 层跳板，检测到循环会中止连接。删除跳板机前，请先修改引用它的主机。
+
+主机簿连接、快速连接及其重连、SFTP 和本地端口转发都会使用所选跳板链。监控沿用当前终端连接。
+
+**本地端口转发。** 在「端口转发」中新建规则，选择已保存的 SSH 主机，填写本地监听地址和目标地址，保存后点击「启动」。例如将本地 `127.0.0.1:3307` 转发到 `127.0.0.1:3306` 时，后一个地址表示 SSH 主机自己的回环地址。当前界面支持本地 TCP 转发，尚未提供远程转发和动态 SOCKS 转发。
+
+## 文件传输
+
+### SFTP
+
+服务器需启用 SFTP 子系统。在「SFTP」页选择主机并打开目标目录。可浏览目录、预览文件开头的 64 KiB、创建文件夹、重命名、下载、删除文件或空目录。
+
+- **上传**可点击「上传」或把文件拖入列表。每个文件最大 64 MiB。切换主机或目录后，旧列表的响应会被丢弃。
+- **同名覆盖**需要确认。Termix 先写入同目录临时文件，等待服务器确认写入和关闭，再替换目标。覆盖已有文件需要服务器支持 `posix-rename@openssh.com`。不支持时保留原文件，请换名上传。
+- **下载**可选择本地目录，遇到同名文件时自动另取文件名。Linux 优先调用 `zenity` 或 `kdialog`，两者都不可用时回退到默认下载目录。
+
+### ZMODEM
+
+远端安装 `lrzsz` 后，可在 SSH 终端中运行 `rz` 选择本地文件上传，或运行 `sz 文件名` 下载远程文件。ZMODEM 通过当前终端会话传输，与 SFTP 页面分开使用。
+
+## 备份与迁移
+
+在「设置 → 备份与迁移」中点击「导出备份」，再在目标设备上点击「导入备份」选择下载目录中的 `termix-backup-*.json`。
+
+| 内容 | JSON 备份行为 |
+| --- | --- |
+| 主机、分组、跳板机关系、命令片段 | 默认包含。导入时重新映射跳板机 ID，按主机地址、端口、用户名和跳板机组合合并。已有主机及其凭据保持原样。 |
+| 主机密码和私钥口令 | 默认不包含。勾选「含密码」后会以**明文**写入 JSON，即使数据库已启用主密码加密。 |
+| 私钥文件 | 仅保存路径。迁移后需另行复制私钥并核对路径。 |
+| 独立密钥链条目、已知主机指纹、转发规则、日志和应用设置 | 不包含。请在新设备上单独配置或核对。 |
+
+导入带凭据的备份前，若目标设备已启用主密码加密，请先解锁。跳板机引用缺失、循环或超过 5 层时，整次导入会回滚。旧版备份若未记录跳板机关联，需要手动补配。
+
+**分享前请检查文件内容。** 即使没有勾选「含密码」，JSON 仍包含主机地址、用户名和命令片段原文。终端导出的日志也可能包含敏感输出。
+
+## 本地数据与安全
+
+- **主密码**使用 Argon2id 派生密钥，以 AES-256-GCM 加密 `secrets` 和 `keychain` 表的凭据字段。启用时会迁移已有凭据，关闭加密后恢复明文存储。主机信息、命令片段、日志及导出的文件不在加密范围内。
+- **主机指纹**采用首次使用时信任（TOFU）。首次连接时记录服务器公钥的 SHA256 指纹，后续指纹变化会阻止连接。请先通过可信渠道核实新指纹。确认服务器已更换密钥后，在「已知主机」中仅删除对应条目，再重新连接。
+- **前端资源**随应用打包。[Tauri 配置](src-tauri/tauri.conf.json) 启用了内容安全策略（CSP），脚本和前端连接默认限于同源。
+
+| 系统 | SQLite 数据库位置 |
+| --- | --- |
+| Windows | `%APPDATA%\com.termix.app\hosts.db` |
+| macOS | `~/Library/Application Support/com.termix.app/hosts.db` |
+| Linux | `$XDG_DATA_HOME/com.termix.app/hosts.db`，默认 `~/.local/share/com.termix.app/hosts.db` |
+
+启动时若新库尚不存在，Termix 会尝试从同级的 `com.termius.lite` 目录复制旧版 `hosts.db`。
+
+## 堡垒机与命令行启动
+
+Termix 能解析 PuTTY 和 Xshell 风格的 SSH 启动参数。若堡垒机允许指定本地客户端，请将程序路径指向 `termix.exe`，按实际参数模板选择调用方式。以下为 Windows 示例，使用时替换地址、用户和密钥路径。
 
 ```powershell
-# 前置：Rust 1.93+（MSVC）、Node 20+、NASM（aws-lc 需要）
-cd termix
-npm install        # 仅安装 @tauri-apps/cli
-npm run dev        # 开发模式运行
-npm run build      # 产出安装包（src-tauri/target/release/bundle/）
+.\termix.exe -ssh -P 2222 -l admin -i "C:\keys\id_ed25519" server.example
+.\termix.exe -url "ssh://admin@server.example:2222"
+.\termix.exe "ssh://admin@server.example:2222"
 ```
 
-> 免 Node 的调试运行：`cd src-tauri && cargo run`（前端为静态文件，无需 dev server）。
+- 不传启动参数时进入主界面。连接参数未提供用户名或端口时，默认使用 `root` 和 `22`。
+- 支持 `-pw` 和 URL 中的密码字段。未提供密码时依次读取 `SSH_PASSWORD`、`SSH_PASS`。指定 `-i` 时，密码用作私钥口令。主机编辑窗口的私钥模式目前只提供路径输入框。
+- 堡垒机启动默认启用 `--interactive-only`，建立交互式 Shell。启动请求只消费一次，临时主机和票据不会写入主机簿或主机凭据表。已知主机指纹和连接日志仍可保存在本地。
+- `--no-interactive-only` 可关闭该模式标记。解析器能识别 `-L`、`-R`、`-D` 和 `ProxyCommand` 等参数，但当前启动流程不会据此创建转发或执行代理命令。需要跳板链时请在主机簿配置。
+- 缺少目标主机或端口无效等参数错误会以代码 `1` 退出。SSH 连接失败由界面提示，请勿依赖固定的连接失败退出码。
 
-### macOS 运行与打包
+避免在脚本或 URL 中硬编码真实密码。命令行参数可能出现在进程列表或终端历史中，应用内的日志脱敏无法清除这些记录。
 
-已支持 macOS 11+（Apple Silicon & Intel）：
-- 本地终端自动适配 `zsh` / `bash` / `sh` / `pwsh`（换行符自动切换为 `\n`，不再依赖 Windows Shell）。
-- `sz` 文件下载自动调用 macOS 原生 Finder 目录选择框（`osascript`）；文件定位自动调用 `open -R`。
-- 多窗口打开（`open_new_window`）在 `.app` Bundle 下使用 `open -n` 拉起独立实例。
-- 应用图标已包含 [icon.icns](src-tauri/icons/icon.icns)（16~1024px PNG 编码），字体自动兼容 `SF Mono` / `Menlo` / `PingFang SC`，快捷键自动显示 `⌘`。
+### 可选的 Windows `ssh://` 协议关联
 
-```bash
-# macOS 前置：Xcode Command Line Tools、Rust 1.93+、Node 20+、cmake（aws-lc-rs 需要）
-xcode-select --install
-brew install cmake
-
-cd termix
-npm install
-npm run dev        # 开发运行
-npm run build      # 产出 .app 与 .dmg（src-tauri/target/release/bundle/）
-```
-
-> 若无本机 Mac，仓库内已提供 GitHub Actions 打包工作流 `.github/workflows/build-macos.yml`（可同时构建 Apple Silicon 与 Intel 两种 `.dmg`）。
-
-### Linux 运行与打包
-
-已支持 Linux（Ubuntu 22.04+ / Debian / Fedora 等主流发行版）：
-- 本地终端自动适配 `bash` / `zsh` / `sh` / `pwsh`（自动设置 `TERM=xterm-256color` 与 `\n` 换行）。
-- 剪贴板自动兼容 `wl-paste`/`wl-copy`（Wayland）、`xclip`、`xsel`（X11）。
-- `sz` 下载目录选择优先调用 `zenity`（GNOME/GTK）或 `kdialog`（KDE），未安装时回退到 `~/Downloads`。
-- 文件定位自动调用 `xdg-open`；应用图标已包含 `512x512` 的 [icon.png](src-tauri/icons/icon.png)。
-
-```bash
-# Ubuntu / Debian 前置依赖（含 Tauri 2 WebKitGTK 4.1 与 aws-lc-rs 所需的 cmake）
-sudo apt-get update
-sudo apt-get install -y \
-  libwebkit2gtk-4.1-dev build-essential curl wget file \
-  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf cmake
-
-cd termix
-npm install
-npm run dev        # 开发运行
-npm run build      # 产出 .deb / .rpm / .AppImage（src-tauri/target/release/bundle/）
-```
-
-> 若无本机 Linux，仓库内已提供 GitHub Actions 打包工作流 `.github/workflows/build-linux.yml`（同时构建 `amd64` 与 `arm64` 的 `.deb` / `.rpm` / `.AppImage`）。
-
-### 平台与架构支持矩阵（AMD64 / ARM64）
-
-| 操作系统 | AMD64 (`x86_64`) | ARM64 (`aarch64`) | GitHub Actions 工作流 |
-| --- | --- | --- | --- |
-| **Windows** | `x86_64-pc-windows-msvc` (`.exe` / `.msi`) | `aarch64-pc-windows-msvc` (`.exe` / `.msi`) | `.github/workflows/build-windows.yml` |
-| **macOS** | `x86_64-apple-darwin` (`.dmg` / `.app`) | `aarch64-apple-darwin` (`.dmg` / `.app`) | `.github/workflows/build-macos.yml` |
-| **Linux** | `x86_64-unknown-linux-gnu` (`.deb` / `.rpm` / `.AppImage`) | `aarch64-unknown-linux-gnu` (`.deb` / `.rpm` / `.AppImage`) | `.github/workflows/build-linux.yml` |
-
-> 应用内自动更新检查（`src-tauri/src/updater.rs`）已按 **OS + 架构** 严格匹配下载包：不会把 `amd64`/`x64` 安装包推荐给 `arm64` 设备（反之亦然）；当对应架构资产暂未上传时，自动回退到 GitHub Release 页面。
-
-## 功能验证（已在真机完成）
-
-自动化集成测试（本地起 russh 测试服务器，打真实 SSH 流量）：`cargo test`
-
-| 用例 | 结果 |
-| --- | --- |
-| 密码认证 + PTY + shell + 数据回显 + resize | ✅ |
-| TOFU：首次连接记录 SHA256 指纹；一致时二次连接放行 | ✅ |
-| 指纹变化 → 拒绝连接并提示新旧指纹（防中间人） | ✅ |
-| 错误密码 → 认证被拒（握手阶段仍记录指纹） | ✅ |
-| 主机簿 SQLite 增删改查（含分组、私钥路径更新） | ✅ |
-| keyring 凭据写入/读回/删除（Windows 凭据管理器） | ✅ |
-
-GUI 实机验证：应用启动 → 窗口正常 → 数据库自动创建（`%APPDATA%\com.termix.app\hosts.db`）→ 主机卡片由 `host_list` 命令从 SQLite 读出并渲染 → 前端 Playwright 模拟验证零 JS 错误。
-
-**历史修复**：初版 vendor 的 xterm-addon-fit 是下载失败的 63 字节错误页，导致前端全崩、主机簿不渲染——已替换为官方 npm 包内容（`src/vendor/addon-fit.js`）。
-
-## 项目结构
-
-```
-termix/
-├── src/                      # 前端（原生 HTML/CSS/JS）
-│   ├── index.html            # 布局：侧栏（快速连接/主机簿/会话）+ 终端区
-│   ├── main.js               # 终端交互 + 主机簿逻辑
-│   ├── style.css
-│   └── vendor/               # xterm.js 本地资源
-└── src-tauri/
-    ├── Cargo.toml
-    └── src/
-        ├── main.rs           # 入口
-        ├── lib.rs            # Tauri 命令层：SSH 会话桥接 + 主机簿 CRUD + known_hosts 管理
-        ├── ssh.rs            # russh 核心：握手、TOFU 校验、密码/私钥认证、PTY shell
-        └── db.rs             # SQLite：hosts 表（主机簿）、known_hosts 表
-```
-
-## 安全设计要点
-
-1. **凭据零落盘**：明文凭据只存 Windows 凭据管理器；数据库与前端均不接触明文。
-2. **TOFU 防中间人**：服务器公钥指纹变化（非首次）时直接拒绝连接，错误信息展示新旧指纹对比。若确认是服务器换密钥，删除 `%APPDATA%\com.termix.app\hosts.db` 中 `known_hosts` 记录（或整库）后重连。
-3. **CSP 关闭说明**：`tauri.conf.json` 中 `csp: null`，仅本地静态资源，无外部网络加载面。
-
-## 堡垒机适配配置说明
-
-`termix.exe` 内置通用堡垒机拉起适配模块（`src-tauri/src/bastion.rs`），可被 **JumpServer、齐治、H3C、行云管家** 等企业堡垒机当作 PuTTY / Xshell 客户端唤起，无需修改堡垒机服务端。
-
-### 支持的命令行格式（按优先级匹配）
-
-| 优先级 | 格式 | 典型调用 | 说明 |
-| --- | --- | --- | --- |
-| 1 | PuTTY 风格 | `termix.exe -ssh -P 2222 -l admin 10.0.0.1` | 解析 host / port / user |
-| 2 | PuTTY 带密码扩展 | `termix.exe -ssh user@host -pw secret -P 22` | 兼容 `user@host` 与 `-pw` |
-| 3 | Xshell / URL 风格 | `termix.exe -url ssh://user:p%40ss@host:port` | 自动百分号解码 `@ # % :` 等特殊字符 |
-| 4 | 裸 `ssh://` URL | `termix.exe "ssh://user@host:port"` | 支持自定义协议处理器拉起 |
-| 5 | 无参数 / 未知参数 | `termix.exe` | 正常进入 GUI 模式，不阻塞启动 |
-
-### 各堡垒机配置方式
-
-- **JumpServer**：个人设置 → 终端客户端 → 协议/客户端选择「PuTTY」或「自定义」，将本地客户端路径指向 `C:\path\to\termix.exe`（若支持自定义参数，可配置 `-ssh -P {port} -l {username} -pw {password} {host}` 或 `-url ssh://{username}:{password}@{host}:{port}`）。
-- **齐治堡垒机**：客户端设置 → SSH 工具路径中选择「PuTTY」或「Xshell」，将执行程序路径替换为 `termix.exe` 即可直接兼容 `-ssh -P ... -l ...` 或 `-url ssh://...`。
-- **H3C / 行云管家**：在本地客户端管理中将 SSH/PuTTY/Xshell 关联程序路径改为 `termix.exe`，保持堡垒机默认参数模板即可。
-
-### 关键行为与安全保障
-
-- **仅交互模式（`--interactive-only`）**：通过堡垒机参数拉起时默认开启，仅建立单条 PTY shell 通道，不执行 `uname` 等 exec 探测，不自动打开 SFTP / 端口转发等额外通道；可用 `--no-interactive-only` 显式关闭。心跳使用 SSH 协议级 keepalive + TCP nodelay。
-- **凭据零落盘 & 脱敏**：一次性密码/票据仅驻留内存，认证结束后立即 volatile 清零；不写入 SQLite `hosts` / `secrets` 表；日志自动将 `-pw`、URL 密码、`token=`、`ticket=`、`password=` 等脱敏为 `****`。
-- **环境变量兜底**：未通过参数传入时，自动读取 `SSH_PASSWORD` / `SSH_PASS` 与 `SSH_PROXY_COMMAND` / `PROXY_COMMAND`。
-- **退出码规范**：`0` 正常 · `1` 参数错误（如缺失 host、非法端口）· `2` 连接失败。
-
-### 可选：注册 Windows `ssh://` URL Scheme
-
-将以下内容保存为 `register-ssh-scheme.reg`（替换实际路径后双击导入）：
+如果希望用 Termix 打开 `ssh://` 链接，可将以下内容保存为 `register-ssh-scheme.reg`，替换为实际安装路径后导入。这会更改当前用户的 SSH 协议关联。
 
 ```reg
 Windows Registry Editor Version 5.00
@@ -170,34 +126,81 @@ Windows Registry Editor Version 5.00
 @="\"C:\\path\\to\\termix.exe\" \"%1\""
 ```
 
-## 版本管理与自动更新
+## 从源码运行
 
-应用启动后会自动静默请求 GitHub Releases API（`https://api.github.com/repos/Eilens/termix/releases/latest`），按 SemVer 比较版本号：
-- 若发现新版本，顶部自动弹出更新提示条（支持查看更新说明、按当前系统与架构自动匹配 `.exe`/`.msi`/`.dmg`/`.AppImage`/`.deb` 下载链接、或「忽略此版本」）。
-- 也可在 **设置 → 关于与版本更新** 中查看当前版本、手动点击 **检查更新** 或开关自动检查。
+后端使用 Rust、Tauri 2、russh、russh-sftp 和 rusqlite。前端使用原生 HTML、CSS、JavaScript 和本地打包的 xterm.js，无需单独启动前端开发服务器。
 
-### 发布新版本步骤
+安装 Rust stable 和 Node.js（构建工作流使用 Node.js 20）。按平台准备本地构建工具后，在仓库根目录执行以下命令。
 
-1. 同步修改版本号（三处保持一致）：
-   - `package.json`（如需）
-   - `src-tauri/Cargo.toml` → `version = "0.2.0"`
-   - `src-tauri/tauri.conf.json` → `"version": "0.2.0"`
-2. 提交并打标签推送：
-   ```bash
-   git add -A
-   git commit -m "chore: release v0.2.0"
-   git tag v0.2.0
-   git push origin main --tags
-   ```
-3. 在 GitHub **Releases** 页面创建正式 Release（tag `v0.2.0`，非 draft/prerelease）并上传各平台安装包，已安装客户端即会自动提示更新。
+| 平台 | 构建准备 | 默认本地 Shell |
+| --- | --- | --- |
+| Windows | Rust MSVC 工具链、Visual Studio C++ 构建工具、WebView2、CMake、NASM | PowerShell，另可选 cmd、pwsh 或 WSL |
+| macOS | Xcode Command Line Tools 和 CMake，应用最低系统版本配置为 macOS 11 | zsh，另可选 bash、sh 或 pwsh |
+| Linux | WebKitGTK 4.1 和下列构建依赖 | bash，另可选 zsh、sh 或 pwsh |
 
-## 后续路线（M3+）
+Ubuntu / Debian 的依赖安装示例与 [Linux 构建工作流](.github/workflows/build-linux.yml) 一致。
 
-- SFTP 文件传输（russh-sftp）
-- 端口转发（本地/远程/动态 SOCKS）
-- 跳板机链式连接
-- Snippet 快捷命令片段
-- 发布 Release 单文件 exe（`npm run build`）
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  libwebkit2gtk-4.1-dev build-essential curl wget file \
+  libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf cmake
+```
+
+Linux 桌面剪贴板可使用 Wayland 的 `wl-copy` / `wl-paste` 或 X11 的 `xclip` / `xsel`。
+
+```sh
+npm ci
+npm run dev
+```
+
+只需调试运行时，也可以直接执行 `cargo run --manifest-path src-tauri/Cargo.toml`。执行 `npm run build` 可为当前平台打包，默认输出到 `src-tauri/target/release/bundle/`。
+
+## 测试
+
+在仓库根目录运行。前端测试使用 Node.js 内置的测试运行器，SSH 集成测试会在本机回环地址启动临时服务器。
+
+```sh
+node --check src/main.js
+node --check src/i18n.js
+node --test tests/frontend.test.cjs
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+| 测试 | 覆盖场景 |
+| --- | --- |
+| [Rust 单元测试](src-tauri/src/) | 凭据加密与迁移、备份去重和回滚、SFTP 写入和关闭应答、路径校验、监控样本解析、ZMODEM、命令行解析及更新包选择 |
+| [SSH 集成测试](src-tauri/tests/ssh_integration.rs) | 密码认证、PTY、回显、指纹变化、两层跳板连接及主机簿读写 |
+| [前端回归测试](tests/frontend.test.cjs) | 目录和监控请求乱序、覆盖确认、模拟拖放、快速连接与重连、断线广播拦截、xterm.js 高亮 |
+
+前端测试模拟了页面和 Tauri 调用。发布前请另行验证从 Windows 资源管理器拖入文件，以及在实际 SFTP 服务器上上传、下载、取消覆盖和处理不支持原子替换的情况。
+
+## 项目结构
+
+| 路径 | 用途 |
+| --- | --- |
+| [src/](src/) | 页面、样式、会话交互、中文与英文文案、xterm.js 资源 |
+| [lib.rs](src-tauri/src/lib.rs) | Tauri 命令、会话管理、本地终端、端口转发和平台适配 |
+| [ssh.rs](src-tauri/src/ssh.rs) · [extras.rs](src-tauri/src/extras.rs) | SSH 握手与认证、跳板链、SFTP、监控采样、JSON 备份 |
+| [db.rs](src-tauri/src/db.rs) · [vault.rs](src-tauri/src/vault.rs) | SQLite 数据模型、迁移和主密码加密 |
+| [bastion.rs](src-tauri/src/bastion.rs) · [zmodem.rs](src-tauri/src/zmodem.rs) | 堡垒机启动参数和终端文件传输 |
+| [updater.rs](src-tauri/src/updater.rs) | 版本比较、发布包选择和更新检查 |
+
+## 版本检查与发布
+
+默认启动后通过系统 `curl` 查询 [GitHub 最新正式版本](https://github.com/Eilens/termix/releases/latest)。在「设置 → 关于与版本更新」中可手动检查或关闭自动检查。发现更新时，应用按操作系统和架构选择下载链接，找不到合适的安装包时打开发布页。安装需由用户完成。
+
+以下工作流都配置了 AMD64 和 ARM64 两个构建目标，可手动触发，也会在推送 `v*` 标签时运行。
+
+| 工作流 | AMD64 | ARM64 | 产物 |
+| --- | --- | --- | --- |
+| [Windows](.github/workflows/build-windows.yml) | `x86_64-pc-windows-msvc` | `aarch64-pc-windows-msvc` | `.exe`、`.msi` |
+| [macOS](.github/workflows/build-macos.yml) | `x86_64-apple-darwin` | `aarch64-apple-darwin` | `.app`、`.dmg` |
+| [Linux](.github/workflows/build-linux.yml) | `x86_64-unknown-linux-gnu` | `aarch64-unknown-linux-gnu` | `.deb`、`.rpm`、`.AppImage` |
+
+1. 同步更新 [Cargo.toml](src-tauri/Cargo.toml) 和 [tauri.conf.json](src-tauri/tauri.conf.json) 中的应用版本号，运行 `cargo check --manifest-path src-tauri/Cargo.toml` 并检查 `Cargo.lock` 的变化。
+2. 运行测试并提交版本变更。为该提交创建匹配的标签（例如 `v0.2.0`）并推送。
+3. 从 GitHub Actions 下载并核对构建产物。工作流只上传构建产物，维护者需另行创建正式 Release 并附上安装包。文件名中保留架构标记，便于客户端识别。
 
 ## License
 

@@ -15,6 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{Mutex as TokioMutex, mpsc};
 
 use ssh::{Auth, SshSession};
+use extras::load_host_auth as load_saved_auth;
+type WeakSshHandle = std::sync::Weak<russh::client::Handle<ssh::ClientHandler>>;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -29,23 +31,9 @@ struct SessionStore(Arc<TokioMutex<HashMap<String, mpsc::Sender<ssh::SessionMsg>
 #[derive(Clone)]
 struct SessionReadyStore(Arc<TokioMutex<HashMap<String, Arc<tokio::sync::Notify>>>>);
 
-/// 监控采样连接缓存：host_id → 长驻 SSH Handle（避免每 3 秒重新做 TCP+KEX+Auth 握手）。
+/// 监控复用当前终端的连接。弱引用不会延长 SSH 会话生命周期。
 #[derive(Clone, Default)]
-struct MonitorStore(
-    Arc<
-        TokioMutex<
-            HashMap<
-                i64,
-                Arc<
-                    TokioMutex<(
-                        russh::client::Handle<ssh::ClientHandler>,
-                        Vec<russh::client::Handle<ssh::ClientHandler>>,
-                    )>,
-                >,
-            >,
-        >,
-    >,
-);
+struct MonitorStore(Arc<TokioMutex<HashMap<String, WeakSshHandle>>>);
 
 /// 运行中的端口转发任务：rule_id → JoinHandle。
 #[derive(Clone)]
@@ -85,40 +73,6 @@ fn emit_conn_log(app: &AppHandle, conn_id: Option<&str>, stage: &str, level: &st
             }),
         );
     }
-}
-
-/// 读取已保存主机的连接参数和认证信息（若启用主密码加密则自动解密）。
-fn load_saved_auth(
-    db: &ssh::SharedDb,
-    vault_state: &vault::VaultState,
-    host_id: i64,
-) -> Result<(db::HostRecord, Auth), String> {
-    let (record, raw_secret) = {
-        let conn = db.lock().map_err(|_| "数据库被锁定".to_string())?;
-        let r = db::get_host(&conn, host_id)?.ok_or_else(|| format!("主机 #{host_id} 不存在"))?;
-        let s = db::get_secret(&conn, host_id)?;
-        (r, s)
-    };
-    let secret = match raw_secret {
-        Some(s) => Some(vault::maybe_decrypt(vault_state, &s)?),
-        None => None,
-    };
-    let auth = match record.auth_type.as_str() {
-        "key" => {
-            let key_path = record
-                .key_path
-                .clone()
-                .ok_or_else(|| "该主机未配置私钥路径".to_string())?;
-            Auth::Key { key_path, passphrase: secret }
-        }
-        _ => {
-            let password = secret.ok_or_else(|| {
-                "该主机未保存密码，请编辑主机并填写密码".to_string()
-            })?;
-            Auth::Password { password }
-        }
-    };
-    Ok((record, auth))
 }
 
 /// 凭据读写：存 SQLite secrets 表（启用主密码加密时自动使用 AES-256-GCM 加解密）。
@@ -286,6 +240,11 @@ async fn connect_core(
         format!("s{n}")
     };
     let id_for_return = id.clone();
+    let handle = Arc::new(handle);
+    let monitors = app.state::<MonitorStore>().inner().clone();
+    if host_id.is_some() {
+        monitors.0.lock().await.insert(id.clone(), Arc::downgrade(&handle));
+    }
 
     let (tx, mut rx) = mpsc::channel::<ssh::SessionMsg>(128);
     let ready = Arc::new(tokio::sync::Notify::new());
@@ -357,6 +316,7 @@ async fn connect_core(
                 }
             }
         }
+        monitors.0.lock().await.remove(&sid);
         drop(handle);
         drop(keepers);
         log_event(&db, "info", &target_label, &format!("会话 {sid} 已关闭"));
@@ -373,6 +333,7 @@ async fn ssh_connect(
     port: u16,
     username: String,
     auth: Auth,
+    jump_host_id: Option<i64>,
     conn_id: Option<String>,
     app: AppHandle,
     session_state: State<'_, SessionStore>,
@@ -386,7 +347,7 @@ async fn ssh_connect(
             .0
             .lock()
             .map_err(|_| "数据库被锁定".to_string())?;
-        db::find_host(&conn, &host, port, &username)
+        db::find_host(&conn, &host, port, &username, jump_host_id)
     }?;
 
     let session_id = connect_core(
@@ -401,7 +362,7 @@ async fn ssh_connect(
         username.clone(),
         auth.clone(),
         existing_id,
-        None,
+        jump_host_id,
         conn_id,
     )
     .await?;
@@ -427,7 +388,7 @@ async fn ssh_connect(
             username,
             auth_type,
             key_path,
-            jump_host_id: None,
+            jump_host_id,
             secret,
         };
         if let Ok(conn) = db_state.0.lock() {
@@ -760,89 +721,47 @@ async fn sftp_upload(
     remote_dir: String,
     filename: String,
     data_b64: String,
+    overwrite: bool,
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
 ) -> Result<String, String> {
+    if data_b64.len() > (64usize * 1024 * 1024).div_ceil(3) * 4 {
+        return Err("单文件上传暂限制 64 MiB 以内".into());
+    }
     let data = base64::engine::general_purpose::STANDARD
         .decode(data_b64.as_bytes())
         .map_err(|e| format!("base64 解码失败: {e}"))?;
-    extras::sftp_upload_file(&db_state.0, &vault_state, host_id, &remote_dir, &filename, &data).await
+    extras::sftp_upload_file(&db_state.0, &vault_state, host_id, &remote_dir, &filename, &data, overwrite).await
 }
 
 // ---------- 实时服务器监控采样 ----------
 
 #[tauri::command]
 async fn monitor_sample(
-    host_id: i64,
-    db_state: State<'_, DbState>,
-    vault_state: State<'_, vault::VaultState>,
+    session_id: String,
     mon_store: State<'_, MonitorStore>,
 ) -> Result<Option<extras::MonitorSample>, String> {
-    // 复用长连接 Handle；若通道打开失败则丢弃缓存并重连一次
-    for attempt in 0..2 {
-        let cached = mon_store.0.lock().await.get(&host_id).cloned();
-        let entry = match cached {
-            Some(e) if attempt == 0 => e,
-            _ => {
-                let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
-                let mut visited = std::collections::HashSet::new();
-                visited.insert(host_id);
-                let pair = extras::connect_handle_with_jump(
-                    db_state.0.clone(),
-                    &vault_state,
-                    &record.hostname,
-                    record.port,
-                    &record.username,
-                    &auth,
-                    record.jump_host_id,
-                    None,
-                    &mut visited,
-                    0,
-                )
-                .await?;
-                let arc = Arc::new(TokioMutex::new(pair));
-                mon_store.0.lock().await.insert(host_id, arc.clone());
-                arc
-            }
-        };
-
-        let ch_res = {
-            let guard = entry.lock().await;
-            guard.0.channel_open_session().await
-        };
-        let mut channel = match ch_res {
-            Ok(c) => c,
-            Err(_) if attempt == 0 => {
-                mon_store.0.lock().await.remove(&host_id);
-                continue;
-            }
-            Err(e) => {
-                mon_store.0.lock().await.remove(&host_id);
-                return Err(format!("打开监控通道失败: {e}"));
-            }
-        };
-
-        if let Err(e) = channel.exec(true, extras::MONITOR_PROBE_CMD).await {
-            mon_store.0.lock().await.remove(&host_id);
-            if attempt == 0 {
-                continue;
-            }
-            return Err(format!("执行监控采样失败: {e}"));
-        }
+    let handle = mon_store.0.lock().await.get(&session_id)
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or_else(|| "监控会话已关闭".to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let mut channel = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+        drop(handle);
+        channel.exec(true, extras::MONITOR_PROBE_CMD).await.map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
-            while let Some(msg) = channel.wait().await {
-                match msg {
-                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
-                    _ => {}
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    if out.len() + data.len() > 65536 { return Err("采样输出过长".to_string()); }
+                    out.extend_from_slice(&data);
                 }
+                ChannelMsg::Failure => return Err("服务器拒绝监控采样".to_string()),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
             }
-        })
-        .await;
-        return Ok(extras::parse_monitor_output(&String::from_utf8_lossy(&out)));
-    }
-    Ok(None)
+        }
+        Ok(extras::parse_monitor_output(&String::from_utf8_lossy(&out)))
+    }).await.map_err(|_| "监控采样超时".to_string())?
 }
 
 // ---------- 主机簿 / Snippets JSON 导入导出备份 ----------
@@ -2005,9 +1924,7 @@ async fn host_delete(
     id: i64,
     state: State<'_, DbState>,
     pf_store: State<'_, PfStore>,
-    mon_store: State<'_, MonitorStore>,
 ) -> Result<(), String> {
-    mon_store.0.lock().await.remove(&id);
     let deleted_pf_ids = {
         let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
         db::delete_host(&conn, id)?
@@ -2126,7 +2043,6 @@ async fn pf_start(
         let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
         db::get_port_forward(&conn, id)?.ok_or_else(|| format!("转发规则 #{id} 不存在"))?
     };
-    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, rule.host_id)?;
     let bind_addr = format!("{}:{}", rule.local_host, rule.local_port);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
@@ -2134,14 +2050,7 @@ async fn pf_start(
 
     let db_shared = db_state.0.clone();
     let target_desc = format!("{} -> {}:{}", bind_addr, rule.remote_host, rule.remote_port);
-    let session = SshSession::connect_raw(
-        db_shared.clone(),
-        &record.hostname,
-        record.port,
-        &record.username,
-        &auth,
-    )
-    .await?;
+    let session = extras::connect_saved_handle(&db_shared, &vault_state, rule.host_id).await?;
     log_event(&db_shared, "ok", &target_desc, &format!("端口转发已启动 ({})", rule.label));
 
     let remote_host = rule.remote_host.clone();
@@ -2161,7 +2070,7 @@ async fn pf_start(
                     tokio::spawn(async move {
                         let ch = {
                             let guard = h.lock().await;
-                            guard.channel_open_direct_tcpip(rh, remote_port, lh, local_port).await
+                            guard.0.channel_open_direct_tcpip(rh, remote_port, lh, local_port).await
                         };
                         match ch {
                             Ok(channel) => {
@@ -2212,15 +2121,7 @@ async fn ssh_exec_once(
     if command.contains('\0') {
         return Err("命令包含非法空字节".to_string());
     }
-    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
-    let handle = SshSession::connect_raw(
-        db_state.0.clone(),
-        &record.hostname,
-        record.port,
-        &record.username,
-        &auth,
-    )
-    .await?;
+    let (handle, _keepers) = extras::connect_saved_handle(&db_state.0, &vault_state, host_id).await?;
     let mut channel = handle
         .channel_open_session()
         .await
