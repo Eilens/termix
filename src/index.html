@@ -167,6 +167,15 @@
                 <button id="ws-ungroup" class="ws-btn" title="拆分为独立标签（不断开连接）">拆分</button>
               </div>
             </div>
+            <!-- FinalShell 风格实时服务器监控条（按需开启；本地终端和堡垒机 --interactive-only 模式自动隐藏/禁用） -->
+            <div id="monitor-bar" hidden>
+              <div class="mon-item"><span class="mon-lbl">CPU</span><div class="mon-track"><div id="mon-cpu-bar" class="mon-fill"></div></div><span id="mon-cpu-val" class="mon-val mono">--%</span></div>
+              <div class="mon-item"><span class="mon-lbl">MEM</span><div class="mon-track"><div id="mon-mem-bar" class="mon-fill"></div></div><span id="mon-mem-val" class="mon-val mono">--</span></div>
+              <div class="mon-item"><span class="mon-lbl">DISK</span><div class="mon-track"><div id="mon-disk-bar" class="mon-fill"></div></div><span id="mon-disk-val" class="mon-val mono">--%</span></div>
+              <div class="mon-item"><span class="mon-lbl">LOAD</span><span id="mon-load-val" class="mon-val mono">--</span></div>
+              <div class="mon-item"><span class="mon-lbl">NET</span><span id="mon-net-val" class="mon-val mono">↓0 ↑0</span></div>
+              <div class="mon-item mon-up"><span id="mon-up-val" class="mon-val mono">--</span></div>
+            </div>
             <div id="term-stack"></div>
             <!-- 终端内查找浮层（Ctrl+Shift+F） -->
             <div id="term-find-bar" hidden>
@@ -247,6 +256,8 @@
                 <button id="btn-toggle-qc" class="qc-chevron-btn" title="展开/收起快速命令栏">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
+                <button id="btn-term-monitor" class="status-btn" type="button" title="开关实时服务器监控条（CPU/内存/磁盘/网速）">监控</button>
+                <button id="btn-term-highlight" class="status-btn" type="button" title="开关关键词高亮（ERROR/WARN/OK/IP）">高亮</button>
                 <button id="btn-term-broadcast" class="status-btn" type="button" title="广播输入：同步发送到所有终端（分屏时同步到可见窗格）">广播</button>
                 <button id="btn-term-find" class="status-btn" type="button" title="终端内查找 (Ctrl+Shift+F)">查找</button>
                 <button id="btn-term-export" class="status-btn" type="button" title="导出当前终端输出为日志">导出</button>
@@ -384,6 +395,8 @@
             <h2 data-i18n="sftp.title">SFTP 文件浏览</h2>
             <div class="page-actions">
               <select id="sftp-host-select" class="tool-select"></select>
+              <button id="sftp-upload" class="btn-tool" title="上传本地文件到当前远程目录">↑ 上传</button>
+              <input id="sftp-file-input" type="file" hidden>
               <button id="sftp-mkdir" class="btn-tool" data-i18n="sftp.mkdir">新建文件夹</button>
               <button id="sftp-refresh" class="btn-primary-sm" data-i18n="sftp.refresh">刷新</button>
             </div>
@@ -394,10 +407,10 @@
             <input id="sftp-path" type="text" value="/">
             <button id="sftp-go" class="btn-primary-sm">前往</button>
           </div>
-          <div id="sftp-status" class="toolbar-hint" style="margin-bottom:8px"></div>
-          <div class="data-table-wrap">
+          <div id="sftp-status" class="toolbar-hint" style="margin-bottom:8px">支持将本地文件直接拖拽到下方列表上传（russh-sftp 协议）</div>
+          <div id="sftp-drop-zone" class="data-table-wrap">
             <table class="data-table">
-              <thead><tr><th>名称</th><th style="width:100px">权限</th><th style="width:90px">大小</th><th style="width:150px">修改时间</th><th style="width:120px">操作</th></tr></thead>
+              <thead><tr><th>名称</th><th style="width:100px">权限</th><th style="width:90px">大小</th><th style="width:150px">修改时间</th><th style="width:200px">操作</th></tr></thead>
               <tbody id="sftp-tbody"></tbody>
             </table>
           </div>
@@ -631,6 +644,24 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
           </section>
 
           <section class="settings-section">
+            <h3>备份与迁移 <span class="section-meta">JSON</span></h3>
+            <div class="settings-card">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">主机簿 / 分组 / Snippets 导入导出</div>
+                  <div class="setting-desc">导出为 JSON 到下载目录；默认不含明文密码，可按需勾选包含</div>
+                </div>
+                <div class="setting-ctrl">
+                  <label class="inline-check"><input id="backup-inc-secrets" type="checkbox"> 含密码</label>
+                  <button id="btn-backup-export" class="btn-tool" type="button">导出备份</button>
+                  <button id="btn-backup-import" class="btn-primary-sm" type="button">导入备份</button>
+                  <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <h3 data-i18n="upd.section">关于与版本更新</h3>
             <div class="settings-card">
               <div class="setting-row">
@@ -684,6 +715,9 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
     </div>
     <div id="f-key-row" hidden>
       <label>私钥路径<input id="f-keypath" type="text" placeholder="C:\Users\you\.ssh\id_ed25519"></label>
+    </div>
+    <div>
+      <label>跳板机（可选 ProxyJump）<select id="f-jump-host"><option value="">直连（不使用跳板机）</option></select></label>
     </div>
     <div class="modal-actions">
       <button id="modal-connect" class="btn-primary">连接</button>

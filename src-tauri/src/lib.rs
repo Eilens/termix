@@ -1,5 +1,6 @@
 pub mod bastion;
 pub mod db;
+pub mod extras;
 pub mod ssh;
 pub mod updater;
 pub mod vault;
@@ -191,7 +192,7 @@ async fn vault_disable(
     Ok(vault::status(&conn, &vault_state))
 }
 
-/// 供 ssh_connect / ssh_connect_saved 共用的内部连接流程。
+/// 供 ssh_connect / ssh_connect_saved 共用的内部连接流程（支持跳板机链式连接）。
 /// 连接成功后更新 last_connected_at（若提供 host_id）。
 async fn connect_core(
     app: AppHandle,
@@ -199,11 +200,13 @@ async fn connect_core(
     ready_state: State<'_, SessionReadyStore>,
     state_zmodem: State<'_, ZmodemUploadStore>,
     db: ssh::SharedDb,
+    vault_state: &vault::VaultState,
     host: String,
     port: u16,
     username: String,
     auth: Auth,
     host_id: Option<i64>,
+    jump_host_id: Option<i64>,
     conn_id: Option<String>,
 ) -> Result<String, String> {
     let target_label = format!("{username}@{host}:{port}");
@@ -214,9 +217,35 @@ async fn connect_core(
             emit_conn_log(&app_c, Some(&cid), stage, level, msg);
         }) as ssh::ProgressCb
     });
-    let session = match SshSession::connect_with_progress(db.clone(), &host, port, &username, &auth, progress).await {
+    let mut visited = std::collections::HashSet::new();
+    if let Some(hid) = host_id {
+        visited.insert(hid);
+    }
+    let (handle, keepers) = match extras::connect_handle_with_jump(
+        db.clone(),
+        vault_state,
+        &host,
+        port,
+        &username,
+        &auth,
+        jump_host_id,
+        progress.clone(),
+        &mut visited,
+        0,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            log_event(&db, "error", &target_label, &e);
+            emit_conn_log(&app, conn_id.as_deref(), "error", "error", &e);
+            return Err(e);
+        }
+    };
+    let session = match SshSession::open_pty_on_handle(handle, progress).await {
         Ok(s) => s,
         Err(e) => {
+            drop(keepers);
             log_event(&db, "error", &target_label, &e);
             emit_conn_log(&app, conn_id.as_deref(), "error", "error", &e);
             return Err(e);
@@ -311,6 +340,7 @@ async fn connect_core(
             }
         }
         drop(handle);
+        drop(keepers);
         log_event(&db, "info", &target_label, &format!("会话 {sid} 已关闭"));
         let _ = app.emit(format!("ssh-closed-{sid}").as_str(), ());
     });
@@ -347,11 +377,13 @@ async fn ssh_connect(
         ready_state,
         zmodem_state,
         db_state.0.clone(),
+        &vault_state,
         host.clone(),
         port,
         username.clone(),
         auth.clone(),
         existing_id,
+        None,
         conn_id,
     )
     .await?;
@@ -377,6 +409,7 @@ async fn ssh_connect(
             username,
             auth_type,
             key_path,
+            jump_host_id: None,
             secret,
         };
         if let Ok(conn) = db_state.0.lock() {
@@ -416,6 +449,7 @@ async fn bastion_connect_pending(
     ready_state: State<'_, SessionReadyStore>,
     zmodem_state: State<'_, ZmodemUploadStore>,
     db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
 ) -> Result<String, String> {
     let req = pending
         .0
@@ -466,17 +500,19 @@ async fn bastion_connect_pending(
         ready_state,
         zmodem_state,
         db_state.0.clone(),
+        &vault_state,
         host,
         port,
         username,
         auth,
+        None,
         None,
         conn_id,
     )
     .await
 }
 
-/// 从主机簿连接：按 id 读取主机记录和钥匙串凭据。
+/// 从主机簿连接：按 id 读取主机记录和凭据（支持跳板机链式连接）。
 #[tauri::command]
 async fn ssh_connect_saved(
     host_id: i64,
@@ -496,11 +532,13 @@ async fn ssh_connect_saved(
         ready_state,
         zmodem_state,
         db_state.0.clone(),
+        &vault_state,
         record.hostname,
         record.port,
         record.username,
         auth,
         Some(host_id),
+        record.jump_host_id,
         conn_id,
     )
     .await
@@ -616,6 +654,179 @@ fn open_external_url(url: String) -> Result<(), String> {
             .map_err(|e| format!("打开浏览器失败: {e}"))?;
     }
     Ok(())
+}
+
+// ---------- 真正 SFTP 子系统（russh-sftp 4.0） ----------
+
+#[tauri::command]
+async fn sftp_list(
+    host_id: i64,
+    path: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<serde_json::Value, String> {
+    let (resolved, entries) = extras::sftp_list_dir(&db_state.0, &vault_state, host_id, &path).await?;
+    Ok(serde_json::json!({ "path": resolved, "entries": entries }))
+}
+
+#[tauri::command]
+async fn sftp_read_preview(
+    host_id: i64,
+    path: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<String, String> {
+    extras::sftp_read_preview(&db_state.0, &vault_state, host_id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_mkdir(
+    host_id: i64,
+    path: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<(), String> {
+    extras::sftp_mkdir(&db_state.0, &vault_state, host_id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_rename(
+    host_id: i64,
+    old_path: String,
+    new_path: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<(), String> {
+    extras::sftp_rename(&db_state.0, &vault_state, host_id, &old_path, &new_path).await
+}
+
+#[tauri::command]
+async fn sftp_remove(
+    host_id: i64,
+    path: String,
+    is_dir: bool,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<(), String> {
+    extras::sftp_remove(&db_state.0, &vault_state, host_id, &path, is_dir).await
+}
+
+#[tauri::command]
+async fn sftp_download(
+    host_id: i64,
+    remote_path: String,
+    filename: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<serde_json::Value, String> {
+    let default_dir = zmodem::downloads_dir();
+    let dl_dir = tokio::task::spawn_blocking(move || pick_folder_dialog(&default_dir))
+        .await
+        .map_err(|e| format!("打开目录选择框失败: {e}"))?
+        .ok_or_else(|| "已取消下载".to_string())?;
+    let (saved, bytes) = extras::sftp_download_file(
+        &db_state.0,
+        &vault_state,
+        host_id,
+        &remote_path,
+        &dl_dir,
+        &filename,
+    )
+    .await?;
+    Ok(serde_json::json!({ "path": saved, "bytes": bytes }))
+}
+
+#[tauri::command]
+async fn sftp_upload(
+    host_id: i64,
+    remote_dir: String,
+    filename: String,
+    data_b64: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<String, String> {
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|e| format!("base64 解码失败: {e}"))?;
+    extras::sftp_upload_file(&db_state.0, &vault_state, host_id, &remote_dir, &filename, &data).await
+}
+
+// ---------- 实时服务器监控采样 ----------
+
+#[tauri::command]
+async fn monitor_sample(
+    host_id: i64,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<Option<extras::MonitorSample>, String> {
+    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(host_id);
+    let (handle, keepers) = extras::connect_handle_with_jump(
+        db_state.0.clone(),
+        &vault_state,
+        &record.hostname,
+        record.port,
+        &record.username,
+        &auth,
+        record.jump_host_id,
+        None,
+        &mut visited,
+        0,
+    )
+    .await?;
+    let mut channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|e| format!("打开监控通道失败: {e}"))?;
+    channel
+        .exec(true, extras::MONITOR_PROBE_CMD)
+        .await
+        .map_err(|e| format!("执行监控采样失败: {e}"))?;
+    let mut out = Vec::new();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    drop(handle);
+    drop(keepers);
+    Ok(extras::parse_monitor_output(&String::from_utf8_lossy(&out)))
+}
+
+// ---------- 主机簿 / Snippets JSON 导入导出备份 ----------
+
+#[tauri::command]
+fn backup_export(
+    include_secrets: bool,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<String, String> {
+    let json = {
+        let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+        extras::build_backup_json(&conn, &vault_state, include_secrets)?
+    };
+    let dir = zmodem::downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
+    let filename = format!("termix-backup-{}.json", db::now_ts());
+    let path = zmodem::unique_download_path(&dir, &filename);
+    std::fs::write(&path, json.as_bytes()).map_err(|e| format!("写入备份文件失败: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn backup_import(
+    json_text: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<extras::BackupImportSummary, String> {
+    let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    extras::import_backup_json(&conn, &vault_state, &json_text)
 }
 
 /// 解析 OpenSSH `~/.ssh/config` 条目（用于一键导入主机簿）。
@@ -2158,6 +2369,16 @@ pub fn run() {
             platform_info,
             ssh_config_preview,
             save_terminal_log,
+            sftp_list,
+            sftp_read_preview,
+            sftp_mkdir,
+            sftp_rename,
+            sftp_remove,
+            sftp_download,
+            sftp_upload,
+            monitor_sample,
+            backup_export,
+            backup_import,
             app_version_info,
             check_for_updates,
             open_external_url,

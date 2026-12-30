@@ -18,11 +18,13 @@ pub struct HostRecord {
     pub username: String,
     pub auth_type: String,
     pub key_path: Option<String>,
+    /// 可选跳板机 ID（ProxyJump 链式连接）。
+    pub jump_host_id: Option<i64>,
     /// 最近一次连接成功的时间戳（秒）；None = 从未连过
     pub last_connected_at: Option<i64>,
 }
 
-/// 前端提交的保存请求。`secret` 仅在保存时进入钥匙串，从不落库、从不回传前端。
+/// 前端提交的保存请求。`secret` 仅在保存时进入本地加密/明文凭据表，从不回传前端。
 #[derive(Debug, Clone, Deserialize)]
 pub struct HostInput {
     pub id: Option<i64>,
@@ -35,6 +37,8 @@ pub struct HostInput {
     pub auth_type: String,
     #[serde(default)]
     pub key_path: Option<String>,
+    #[serde(default)]
+    pub jump_host_id: Option<i64>,
     /// None = 不修改已存凭据；Some("") = 清除；Some(非空) = 写入。
     #[serde(default)]
     pub secret: Option<String>,
@@ -67,6 +71,7 @@ pub fn init(path: &std::path::Path) -> Result<Connection, String> {
     .map_err(|e| format!("初始化数据表失败: {e}"))?;
     // 迁移：老库补列（列已存在时报错，忽略）
     let _ = conn.execute("ALTER TABLE hosts ADD COLUMN last_connected_at INTEGER", []);
+    let _ = conn.execute("ALTER TABLE hosts ADD COLUMN jump_host_id INTEGER", []);
     // 凭据表（替代 keyring，个人工具本地存储）
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS secrets (
@@ -160,10 +165,11 @@ fn row_to_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostRecord> {
         auth_type: row.get(6)?,
         key_path: row.get(7)?,
         last_connected_at: row.get(8)?,
+        jump_host_id: row.get(9)?,
     })
 }
 
-const HOST_COLS: &str = "id, label, group_name, hostname, port, username, auth_type, key_path, last_connected_at";
+const HOST_COLS: &str = "id, label, group_name, hostname, port, username, auth_type, key_path, last_connected_at, jump_host_id";
 
 pub fn list_hosts(conn: &Connection) -> Result<Vec<HostRecord>, String> {
     let mut stmt = conn
@@ -224,10 +230,10 @@ pub fn save_host(conn: &Connection, input: &HostInput) -> Result<i64, String> {
     let id = match input.id {
         Some(id) => {
             conn.execute(
-                "UPDATE hosts SET label=?1, group_name=?2, hostname=?3, port=?4, username=?5, auth_type=?6, key_path=?7, updated_at=?8 WHERE id=?9",
+                "UPDATE hosts SET label=?1, group_name=?2, hostname=?3, port=?4, username=?5, auth_type=?6, key_path=?7, jump_host_id=?8, updated_at=?9 WHERE id=?10",
                 params![
                     input.label, input.group_name, input.hostname, input.port,
-                    input.username, input.auth_type, input.key_path, now, id
+                    input.username, input.auth_type, input.key_path, input.jump_host_id, now, id
                 ],
             )
             .map_err(|e| format!("更新主机失败: {e}"))?;
@@ -235,10 +241,10 @@ pub fn save_host(conn: &Connection, input: &HostInput) -> Result<i64, String> {
         }
         None => {
             conn.execute(
-                "INSERT INTO hosts (label, group_name, hostname, port, username, auth_type, key_path, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
+                "INSERT INTO hosts (label, group_name, hostname, port, username, auth_type, key_path, jump_host_id, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
                 params![
                     input.label, input.group_name, input.hostname, input.port,
-                    input.username, input.auth_type, input.key_path, now
+                    input.username, input.auth_type, input.key_path, input.jump_host_id, now
                 ],
             )
             .map_err(|e| format!("新增主机失败: {e}"))?;
@@ -311,6 +317,7 @@ pub fn duplicate_host(conn: &Connection, id: i64) -> Result<i64, String> {
         username: h.username,
         auth_type: h.auth_type,
         key_path: h.key_path,
+        jump_host_id: h.jump_host_id,
         secret: None,
     };
     let new_id = save_host(conn, &input)?;

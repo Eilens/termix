@@ -311,6 +311,7 @@ fn test_hostbook_crud() {
         username: "deploy".into(),
         auth_type: "password".into(),
         key_path: None,
+        jump_host_id: None,
         secret: Some("never-stored-here".into()),
     };
     let id = termix_lib::db::save_host(&conn, &input).unwrap();
@@ -336,6 +337,7 @@ fn test_hostbook_crud() {
         username: "deploy".into(),
         auth_type: "key".into(),
         key_path: Some("/path/to/key".into()),
+        jump_host_id: None,
         secret: None,
     };
     termix_lib::db::save_host(&conn, &updated).unwrap();

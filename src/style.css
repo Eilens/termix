@@ -1284,3 +1284,38 @@ body {
 .sshcfg-meta { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .sshcfg-label { font-weight: 600; color: var(--text-strong); }
 .sshcfg-sub { font-size: 11px; color: var(--text-muted); font-family: Consolas, monospace; }
+
+/* ===== FinalShell 风格实时服务器监控条 ===== */
+#monitor-bar {
+  height: 28px; flex-shrink: 0;
+  display: flex; align-items: center; gap: 16px;
+  padding: 0 12px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto; white-space: nowrap;
+  font-size: 11px;
+}
+#monitor-bar[hidden] { display: none !important; }
+.mon-item { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.mon-lbl { color: var(--text-muted); font-weight: 600; font-size: 10px; letter-spacing: .3px; }
+.mon-track {
+  width: 56px; height: 6px; border-radius: 999px;
+  background: var(--bg-input); overflow: hidden;
+  border: 1px solid var(--border-card);
+}
+.mon-fill {
+  height: 100%; width: 0%; border-radius: 999px;
+  background: #22c55e; transition: width .35s ease, background .25s ease;
+}
+.mon-fill.warn { background: #f59e0b; }
+.mon-fill.high { background: #ef4444; }
+.mon-val { color: var(--text-strong); font-size: 11px; }
+.mon-up { margin-left: auto; }
+#sftp-drop-zone.drag-over {
+  outline: 2px dashed var(--accent);
+  outline-offset: -3px;
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-card));
+}
+#btn-term-monitor.active, #btn-term-highlight.active {
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}

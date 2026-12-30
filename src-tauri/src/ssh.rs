@@ -226,15 +226,20 @@ impl SshSession {
         Self::connect_raw_with_progress(db, host, port, username, auth, None).await
     }
 
-    /// 带实时进度回调的 `connect_raw`。
-    pub async fn connect_raw_with_progress(
+    /// 在任意异步字节流（直连 `TcpStream` 或跳板机 `ChannelStream`）上完成 SSH 握手与认证。
+    pub async fn connect_over_stream<S>(
         db: SharedDb,
+        stream: S,
         host: &str,
         port: u16,
         username: &str,
         auth: &Auth,
         progress: Option<ProgressCb>,
-    ) -> Result<Handle<ClientHandler>, String> {
+        t_tcp: u128,
+    ) -> Result<Handle<ClientHandler>, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let t0 = std::time::Instant::now();
         let config = Config {
             inactivity_timeout: Some(Duration::from_secs(600)),
@@ -245,24 +250,6 @@ impl SshSession {
         };
         let key_error = Arc::new(Mutex::new(None));
         let handler = ClientHandler::with_progress(db.clone(), host, port, key_error.clone(), progress.clone());
-
-        // 显式使用 TCP_NODELAY + 10s 连接超时，避免 IPv6/Nagle/死地址拖慢握手
-        let addr = format!("{host}:{port}");
-        emit_progress(&progress, "tcp", "info", &format!("正在建立 TCP 连接到 {addr} …"));
-        let stream = match tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio::net::TcpStream::connect(&addr),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(format!("TCP 连接 {addr} 失败: {e}")),
-            Err(_) => return Err(format!("TCP 连接 {addr} 超时（10s）")),
-        };
-        let _ = stream.set_nodelay(true);
-        let peer = stream.peer_addr().map(|p| p.to_string()).unwrap_or_else(|_| addr.clone());
-        let t_tcp = t0.elapsed().as_millis();
-        emit_progress(&progress, "tcp", "ok", &format!("TCP 已连接 {peer} ({t_tcp}ms)"));
 
         emit_progress(&progress, "kex", "info", "正在进行 SSH 协议握手与密钥协商…");
         let mut handle = match tokio::time::timeout(
@@ -280,7 +267,7 @@ impl SshSession {
             }
             Err(_) => return Err("SSH 握手超时（15s）".to_string()),
         };
-        let t_kex = t0.elapsed().as_millis() - t_tcp;
+        let t_kex = t0.elapsed().as_millis();
         emit_progress(&progress, "kex", "ok", &format!("SSH 握手完成 ({t_kex}ms)"));
 
         let auth_result = match auth {
@@ -323,7 +310,7 @@ impl SshSession {
         if !auth_result.success() {
             return Err("认证被服务器拒绝（用户名或凭据错误）".to_string());
         }
-        let t_auth = t0.elapsed().as_millis() - t_tcp - t_kex;
+        let t_auth = t0.elapsed().as_millis().saturating_sub(t_kex);
         let timing = format!("耗时明细: TCP {t_tcp}ms · KEX {t_kex}ms · Auth {t_auth}ms");
         emit_progress(&progress, "auth", "ok", &format!("身份认证成功 ({t_auth}ms)"));
         if let Ok(conn) = db.lock() {
@@ -336,6 +323,62 @@ impl SshSession {
         }
 
         Ok(handle)
+    }
+
+    /// 带实时进度回调的 `connect_raw`（TCP 直连）。
+    pub async fn connect_raw_with_progress(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+    ) -> Result<Handle<ClientHandler>, String> {
+        let t0 = std::time::Instant::now();
+        // 显式使用 TCP_NODELAY + 10s 连接超时，避免 IPv6/Nagle/死地址拖慢握手
+        let addr = format!("{host}:{port}");
+        emit_progress(&progress, "tcp", "info", &format!("正在建立 TCP 连接到 {addr} …"));
+        let stream = match tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(format!("TCP 连接 {addr} 失败: {e}")),
+            Err(_) => return Err(format!("TCP 连接 {addr} 超时（10s）")),
+        };
+        let _ = stream.set_nodelay(true);
+        let peer = stream.peer_addr().map(|p| p.to_string()).unwrap_or_else(|_| addr.clone());
+        let t_tcp = t0.elapsed().as_millis();
+        emit_progress(&progress, "tcp", "ok", &format!("TCP 已连接 {peer} ({t_tcp}ms)"));
+
+        Self::connect_over_stream(db, stream, host, port, username, auth, progress, t_tcp).await
+    }
+
+    /// 在已认证的 SSH Handle 上打开交互式 PTY shell。
+    pub async fn open_pty_on_handle(
+        handle: Handle<ClientHandler>,
+        progress: Option<ProgressCb>,
+    ) -> Result<Self, String> {
+        emit_progress(&progress, "pty", "info", "正在打开 SSH 会话通道…");
+        let channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("打开会话通道失败: {e}"))?;
+        emit_progress(&progress, "pty", "info", "正在请求 PTY (xterm-256color) …");
+        channel
+            .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+            .await
+            .map_err(|e| format!("请求 PTY 失败: {e}"))?;
+        emit_progress(&progress, "pty", "info", "正在启动交互式 shell …");
+        channel
+            .request_shell(true)
+            .await
+            .map_err(|e| format!("请求 shell 失败: {e}"))?;
+        emit_progress(&progress, "done", "ok", "终端会话已建立，正在进入交互界面");
+
+        Ok(Self { handle, channel: Some(channel) })
     }
 
     /// TCP 连接 → SSH 握手（含 known_hosts 校验）→ 认证 → 打开 PTY shell 通道。
