@@ -618,6 +618,111 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 解析 OpenSSH `~/.ssh/config` 条目（用于一键导入主机簿）。
+#[derive(Debug, Clone, serde::Serialize)]
+struct SshConfigEntry {
+    label: String,
+    hostname: String,
+    port: u16,
+    username: String,
+    key_path: Option<String>,
+}
+
+fn parse_ssh_config(content: &str) -> Vec<SshConfigEntry> {
+    let mut entries = Vec::new();
+    let mut cur_aliases: Vec<String> = Vec::new();
+    let mut hostname: Option<String> = None;
+    let mut port: u16 = 22;
+    let mut username: Option<String> = None;
+    let mut key_path: Option<String> = None;
+
+    let flush = |aliases: &mut Vec<String>,
+                 hn: &mut Option<String>,
+                 p: &mut u16,
+                 u: &mut Option<String>,
+                 kp: &mut Option<String>,
+                 out: &mut Vec<SshConfigEntry>| {
+        for alias in aliases.drain(..) {
+            if alias.is_empty() || alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
+                continue;
+            }
+            let target_host = hn.clone().unwrap_or_else(|| alias.clone());
+            out.push(SshConfigEntry {
+                label: alias,
+                hostname: target_host,
+                port: *p,
+                username: u.clone().unwrap_or_else(|| "root".to_string()),
+                key_path: kp.clone(),
+            });
+        }
+        *hn = None;
+        *p = 22;
+        *u = None;
+        *kp = None;
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, |c: char| c.is_ascii_whitespace() || c == '=');
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts.next().unwrap_or("").trim().trim_matches('"').to_string();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "host" => {
+                flush(&mut cur_aliases, &mut hostname, &mut port, &mut username, &mut key_path, &mut entries);
+                cur_aliases = val.split_whitespace().map(|s| s.to_string()).collect();
+            }
+            "match" => {
+                flush(&mut cur_aliases, &mut hostname, &mut port, &mut username, &mut key_path, &mut entries);
+            }
+            "hostname" => hostname = Some(val),
+            "port" => {
+                if let Ok(parsed) = val.parse::<u16>() {
+                    if parsed > 0 {
+                        port = parsed;
+                    }
+                }
+            }
+            "user" => username = Some(val),
+            "identityfile" => {
+                if key_path.is_none() {
+                    key_path = Some(val);
+                }
+            }
+            _ => {}
+        }
+    }
+    flush(&mut cur_aliases, &mut hostname, &mut port, &mut username, &mut key_path, &mut entries);
+    entries
+}
+
+/// 读取本机 `~/.ssh/config` 并解析出可导入的主机列表。
+#[tauri::command]
+fn ssh_config_preview() -> Result<Vec<SshConfigEntry>, String> {
+    let path = ssh::expand_tilde("~/.ssh/config");
+    if !path.is_file() {
+        return Err(format!("未找到 SSH 配置文件：{}", path.display()));
+    }
+    let content = std::fs::read_to_string(&path)
+        .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    Ok(parse_ssh_config(&content))
+}
+
+/// 将终端输出缓冲导出到用户下载目录（自动清洗文件名并避免覆盖）。
+#[tauri::command]
+fn save_terminal_log(filename: String, content: String) -> Result<String, String> {
+    let dir = zmodem::downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
+    let path = zmodem::unique_download_path(&dir, &filename);
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("保存日志失败: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// 查询当前运行平台信息，供前端自适应默认 Shell、快捷键与占位符。
 #[tauri::command]
 fn platform_info() -> serde_json::Value {
@@ -2051,6 +2156,8 @@ pub fn run() {
         .manage(ZmodemUploadStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .invoke_handler(tauri::generate_handler![
             platform_info,
+            ssh_config_preview,
+            save_terminal_log,
             app_version_info,
             check_for_updates,
             open_external_url,
@@ -2108,4 +2215,38 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ssh_config_handles_entries_and_wildcards() {
+        let sample = r#"
+# global default
+Host *
+    ServerAliveInterval 60
+
+Host prod web1
+    HostName 10.0.0.10
+    User deploy
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+
+Host staging
+    HostName 10.0.0.20
+"#;
+        let items = parse_ssh_config(sample);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].label, "prod");
+        assert_eq!(items[0].hostname, "10.0.0.10");
+        assert_eq!(items[0].username, "deploy");
+        assert_eq!(items[0].port, 2222);
+        assert_eq!(items[0].key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(items[1].label, "web1");
+        assert_eq!(items[2].label, "staging");
+        assert_eq!(items[2].username, "root");
+        assert_eq!(items[2].port, 22);
+    }
 }

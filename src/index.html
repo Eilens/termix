@@ -112,6 +112,10 @@
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
                 <span data-i18n="top.sftp">SFTP</span>
               </button>
+              <button id="btn-import-ssh-config" class="btn-tool" title="从本机 ~/.ssh/config 导入主机">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span data-i18n="hosts.import_ssh">导入 Config</span>
+              </button>
               <button id="btn-clear-filter" class="btn-tool" data-i18n="hosts.clear_filter" hidden>清除分组筛选 ×</button>
             </div>
             <div class="toolbar-right">
@@ -164,6 +168,23 @@
               </div>
             </div>
             <div id="term-stack"></div>
+            <!-- 终端内查找浮层（Ctrl+Shift+F） -->
+            <div id="term-find-bar" hidden>
+              <input id="term-find-input" type="text" placeholder="查找终端输出…">
+              <button id="term-find-case" class="tf-btn" type="button" title="区分大小写">Aa</button>
+              <span id="term-find-count" class="tf-count mono">0/0</span>
+              <button id="term-find-prev" class="tf-btn" type="button" title="上一个 (Shift+Enter)">↑</button>
+              <button id="term-find-next" class="tf-btn" type="button" title="下一个 (Enter)">↓</button>
+              <button id="term-find-close" class="tf-btn" type="button" title="关闭 (Esc)">×</button>
+            </div>
+            <!-- 断线保留输出 + 一键重连提示条 -->
+            <div id="reconnect-banner" hidden>
+              <span id="reconnect-text">连接已断开</span>
+              <div class="rb-actions">
+                <button id="btn-reconnect-now" class="btn-primary-sm" type="button">重新连接</button>
+                <button id="btn-reconnect-close" class="btn-tool" type="button">关闭标签</button>
+              </div>
+            </div>
             <!-- Termius 风格连接动画与实时日志层 -->
             <div id="conn-overlay" hidden>
               <div class="conn-card">
@@ -226,6 +247,10 @@
                 <button id="btn-toggle-qc" class="qc-chevron-btn" title="展开/收起快速命令栏">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
+                <button id="btn-term-broadcast" class="status-btn" type="button" title="广播输入：同步发送到所有终端（分屏时同步到可见窗格）">广播</button>
+                <button id="btn-term-find" class="status-btn" type="button" title="终端内查找 (Ctrl+Shift+F)">查找</button>
+                <button id="btn-term-export" class="status-btn" type="button" title="导出当前终端输出为日志">导出</button>
+                <button id="btn-term-clear" class="status-btn" type="button" title="清屏">清屏</button>
                 <button id="btn-term-snippets" class="status-btn" title="插入快捷命令">Snippets</button>
                 <button id="btn-term-theme" class="status-btn status-icon-btn" data-i18n-title="ts.toggle_tip" title="主题与字体">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor"/></svg>

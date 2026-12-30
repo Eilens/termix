@@ -235,6 +235,8 @@ function switchView(name) {
   if (name === 'term' && activeSessionId && sessions.has(activeSessionId)) {
     refreshQuickCmdBar();
     syncTermSidebarState();
+    syncReconnectBanner();
+    syncBroadcastUI();
     applySplitLayout();
     requestAnimationFrame(() => {
       paneIds.forEach(pid => { const ps = sessions.get(pid); if (ps) ps.fit.fit(); });
@@ -353,7 +355,7 @@ function makeSessionDom(name) {
     } else {
       const text = await readClipboardText();
       if (text && activeSessionId) {
-        invoke('ssh_write', { id: activeSessionId, data: toBase64(new TextEncoder().encode(text)) });
+        sendTerminalInput(activeSessionId, text);
       }
     }
   });
@@ -576,12 +578,17 @@ function activateSession(id) {
   }
   switchView('term');
   applySplitLayout();
+  syncReconnectBanner();
 }
 
 async function closeSession(id) {
+  const s = sessions.get(id);
+  if (s) s.manualClose = true;
   paneIds = paneIds.filter(pid => pid !== id);
   try { await invoke('ssh_disconnect', { id }); } catch (e) {}
   destroySessionDom(id);
+  syncBroadcastUI();
+  syncReconnectBanner();
   refreshHosts();
   if (sessions.size === 0) {
     activeSessionId = null;
@@ -1008,23 +1015,21 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
     activateSession(id);
 
     sess.term.onData(d => {
-      invoke('ssh_write', { id, data: toBase64(new TextEncoder().encode(d)) });
+      sendTerminalInput(id, d);
     });
     sess.term.onResize(({ cols, rows }) => {
-      invoke('ssh_resize', { id, cols, rows });
+      if (!sess.disconnected) invoke('ssh_resize', { id, cols, rows });
     });
 
     sess.unlistenData = await listen(`ssh-data-${id}`, ev => sess.term.write(fromBase64(ev.payload)));
     sess.unlistenClosed = await listen(`ssh-closed-${id}`, () => {
-      destroySessionDom(id);
+      if (sess.manualClose || sess.disconnected) return;
+      sess.disconnected = true;
+      sess.tabEl.querySelector('.dot')?.classList.add('disconnected');
+      sess.term.writeln('\r\n\x1b[33m[连接已断开 — 已保留历史输出，可点击下方「重新连接」]\x1b[0m');
+      syncBroadcastUI();
+      syncReconnectBanner();
       refreshHosts();
-      if (sessions.size === 0) {
-        activeSessionId = null;
-        setStatus('连接已关闭');
-        if ($('term-view').classList.contains('active')) switchView('hosts');
-      } else if (activeSessionId === id) {
-        activateSession([...sessions.keys()][sessions.size - 1]);
-      }
     });
     // 监听就绪后再通知后端开始推流，彻底消除首屏 MOTD/提示符丢失竞态
     invoke('ssh_attach', { id }).catch(() => {});
@@ -3370,7 +3375,15 @@ document.addEventListener('keydown', async e => {
   const match = id => sc[id] && sc[id].toLowerCase() === combo.toLowerCase();
 
   if (match('newHost')) { e.preventDefault(); openModalForNew(); }
-  else if (match('search')) { e.preventDefault(); switchView('hosts'); setTimeout(() => $('search-input').focus(), 30); }
+  else if (match('search')) {
+    e.preventDefault();
+    if (inTerm && activeSessionId && sessions.has(activeSessionId)) {
+      openTermFindBar();
+    } else {
+      switchView('hosts');
+      setTimeout(() => $('search-input').focus(), 30);
+    }
+  }
   else if (match('navHosts')) { e.preventDefault(); switchView('hosts'); }
   else if (match('navSftp')) { e.preventDefault(); switchView('sftp'); }
   else if (match('navKeychain')) { e.preventDefault(); switchView('keychain'); }
@@ -3391,7 +3404,7 @@ document.addEventListener('keydown', async e => {
   else if (match('pasteTerm') && activeSessionId && $('term-view').classList.contains('active')) {
     e.preventDefault();
     const text = await readClipboardText();
-    if (text) invoke('ssh_write', { id: activeSessionId, data: toBase64(new TextEncoder().encode(text)) });
+    if (text) sendTerminalInput(activeSessionId, text);
   }
 }, true);
 
@@ -3608,6 +3621,274 @@ $('ts-snippet-add')?.addEventListener('click', () => {
   $('qc-add-btn')?.click();
 });
 $('ts-history-refresh')?.addEventListener('click', renderTermSidebarHistory);
+
+/* ================= 热门增强：广播输入 / 断线重连 / 查找 / 导出 / 清屏 / 导入 SSH Config ================= */
+let broadcastEnabled = false;
+
+function getBroadcastTargets(sourceId) {
+  if (!broadcastEnabled) return [sourceId];
+  const pool = paneIds.length > 1 ? paneIds : [...sessions.keys()];
+  const live = pool.filter(sid => {
+    const sv = sessions.get(sid);
+    return sv && !sv.disconnected;
+  });
+  return live.length ? live : [sourceId];
+}
+
+function sendTerminalInput(sourceId, text) {
+  if (!text) return;
+  const payload = toBase64(new TextEncoder().encode(text));
+  const targets = getBroadcastTargets(sourceId);
+  targets.forEach(sid => {
+    const sv = sessions.get(sid);
+    if (sv && !sv.disconnected) {
+      invoke('ssh_write', { id: sid, data: payload }).catch(() => {});
+    }
+  });
+}
+
+function syncBroadcastUI() {
+  const btn = $('btn-term-broadcast');
+  if (!btn) return;
+  btn.classList.toggle('active', broadcastEnabled);
+  if (broadcastEnabled) {
+    const cnt = getBroadcastTargets(activeSessionId).length;
+    btn.textContent = `广播(${cnt})`;
+    setStatus(`⚠ 广播输入已开启：输入将同步发送到 ${cnt} 个终端`);
+  } else {
+    btn.textContent = '广播';
+    const cur = activeSessionId ? sessions.get(activeSessionId) : null;
+    if (cur) setStatus(cur.disconnected ? `${cur.name} 已断开` : `已连接 ${cur.name}`);
+  }
+}
+
+$('btn-term-broadcast')?.addEventListener('click', () => {
+  broadcastEnabled = !broadcastEnabled;
+  syncBroadcastUI();
+  showToast(
+    broadcastEnabled
+      ? '已开启多终端广播输入（再次点击关闭）'
+      : '已关闭广播输入',
+    'info'
+  );
+});
+
+function syncReconnectBanner() {
+  const bar = $('reconnect-banner');
+  if (!bar) return;
+  const cur = activeSessionId ? sessions.get(activeSessionId) : null;
+  const show = !!(cur && cur.disconnected && $('term-view')?.classList.contains('active'));
+  bar.hidden = !show;
+  if (show && $('reconnect-text')) {
+    $('reconnect-text').textContent = `「${cur.name}」连接已断开，已保留历史输出`;
+  }
+}
+
+$('btn-reconnect-now')?.addEventListener('click', async () => {
+  if (!activeSessionId) return;
+  const oldId = activeSessionId;
+  const cur = sessions.get(oldId);
+  if (!cur) return;
+  if (cur.meta?.kind === 'bastion') {
+    showToast('堡垒机一次性票据已消费，请重新从堡垒机拉起', 'info');
+    return;
+  }
+  const newId = await duplicateSession(oldId);
+  if (newId) await closeSession(oldId);
+});
+
+$('btn-reconnect-close')?.addEventListener('click', () => {
+  if (activeSessionId) closeSession(activeSessionId);
+});
+
+// ---- 终端内查找浮层 ----
+let findMatches = [];
+let findIndex = -1;
+let findCaseSensitive = false;
+
+function openTermFindBar() {
+  const bar = $('term-find-bar');
+  if (!bar) return;
+  bar.hidden = false;
+  const inp = $('term-find-input');
+  if (inp) {
+    inp.focus();
+    inp.select();
+    runTermFind(0);
+  }
+}
+
+function closeTermFindBar() {
+  const bar = $('term-find-bar');
+  if (bar) bar.hidden = true;
+  if (activeSessionId) sessions.get(activeSessionId)?.term.focus();
+}
+
+function collectTermMatches(term, query, caseSensitive) {
+  const buf = term.buffer?.active;
+  if (!buf || !query) return [];
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const matches = [];
+  for (let row = 0; row < buf.length; row++) {
+    const lineObj = buf.getLine(row);
+    if (!lineObj) continue;
+    const raw = lineObj.translateToString(true);
+    const hay = caseSensitive ? raw : raw.toLowerCase();
+    let idx = 0;
+    while (idx <= hay.length - needle.length) {
+      const pos = hay.indexOf(needle, idx);
+      if (pos === -1) break;
+      matches.push({ row, col: pos, len: query.length });
+      idx = pos + Math.max(1, needle.length);
+      if (matches.length >= 2000) return matches;
+    }
+  }
+  return matches;
+}
+
+function jumpTermMatch(delta) {
+  const sess = activeSessionId ? sessions.get(activeSessionId) : null;
+  const countEl = $('term-find-count');
+  if (!sess || !findMatches.length) {
+    if (countEl) countEl.textContent = '0/0';
+    return;
+  }
+  findIndex = (findIndex + delta + findMatches.length) % findMatches.length;
+  const m = findMatches[findIndex];
+  sess.term.select(m.col, m.row, m.len);
+  sess.term.scrollToLine(Math.max(0, m.row - 4));
+  if (countEl) countEl.textContent = `${findIndex + 1}/${findMatches.length}`;
+}
+
+function runTermFind(delta = 0) {
+  const sess = activeSessionId ? sessions.get(activeSessionId) : null;
+  const q = $('term-find-input')?.value || '';
+  if (!sess || !q) {
+    findMatches = [];
+    findIndex = -1;
+    if ($('term-find-count')) $('term-find-count').textContent = '0/0';
+    sess?.term.clearSelection();
+    return;
+  }
+  findMatches = collectTermMatches(sess.term, q, findCaseSensitive);
+  if (!findMatches.length) {
+    findIndex = -1;
+    if ($('term-find-count')) $('term-find-count').textContent = '0/0';
+    sess.term.clearSelection();
+    return;
+  }
+  findIndex = delta === 0 ? findMatches.length - 1 : findIndex;
+  jumpTermMatch(delta === 0 ? 0 : delta);
+}
+
+$('btn-term-find')?.addEventListener('click', openTermFindBar);
+$('term-find-close')?.addEventListener('click', closeTermFindBar);
+$('term-find-prev')?.addEventListener('click', () => jumpTermMatch(-1));
+$('term-find-next')?.addEventListener('click', () => jumpTermMatch(1));
+$('term-find-case')?.addEventListener('click', () => {
+  findCaseSensitive = !findCaseSensitive;
+  $('term-find-case')?.classList.toggle('active', findCaseSensitive);
+  runTermFind(0);
+});
+$('term-find-input')?.addEventListener('input', () => runTermFind(0));
+$('term-find-input')?.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); jumpTermMatch(e.shiftKey ? -1 : 1); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeTermFindBar(); }
+});
+
+// ---- 导出当前终端完整输出为日志文件 ----
+$('btn-term-export')?.addEventListener('click', async () => {
+  const sess = activeSessionId ? sessions.get(activeSessionId) : null;
+  if (!sess) return;
+  const buf = sess.term.buffer?.active;
+  if (!buf) return;
+  const lines = [];
+  for (let i = 0; i < buf.length; i++) {
+    const l = buf.getLine(i);
+    if (l) lines.push(l.translateToString(true));
+  }
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  const safeName = (sess.name || 'session').replace(/[^a-zA-Z0-9._-]+/g, '_');
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  const filename = `termix_${safeName}_${stamp}.log`;
+  try {
+    const saved = await invoke('save_terminal_log', { filename, content: lines.join('\n') + '\n' });
+    showToast(`已导出日志：${saved}`, 'info');
+  } catch (e) {
+    showToast(`导出失败：${e}`);
+  }
+});
+
+// ---- 清屏 ----
+$('btn-term-clear')?.addEventListener('click', () => {
+  const sess = activeSessionId ? sessions.get(activeSessionId) : null;
+  if (!sess) return;
+  sess.term.clear();
+  sess.term.focus();
+});
+
+// ---- 一键导入 ~/.ssh/config ----
+$('btn-import-ssh-config')?.addEventListener('click', async () => {
+  let entries = [];
+  try {
+    entries = await invoke('ssh_config_preview');
+  } catch (e) {
+    showToast(String(e));
+    return;
+  }
+  if (!entries.length) {
+    showToast('~/.ssh/config 中未解析到可导入的主机', 'info');
+    return;
+  }
+  const existingKeys = new Set(allHosts.map(h => `${h.hostname}:${h.port}:${h.username}`));
+  const rowsHtml = entries.map((en, idx) => {
+    const k = `${en.hostname}:${en.port}:${en.username}`;
+    const exists = existingKeys.has(k);
+    return (
+      `<label class="sshcfg-row${exists ? ' exists' : ''}">` +
+      `<input type="checkbox" class="sshcfg-chk" data-idx="${idx}" ${exists ? '' : 'checked'}>` +
+      `<div class="sshcfg-meta">` +
+      `<span class="sshcfg-label">${escapeHtml(en.label)}${exists ? ' <span class="pill">已存在</span>' : ''}</span>` +
+      `<span class="sshcfg-sub">${escapeHtml(en.username)}@${escapeHtml(en.hostname)}:${en.port}${en.key_path ? ' · key' : ''}</span>` +
+      `</div></label>`
+    );
+  }).join('');
+  openSubModal(
+    `导入 ~/.ssh/config（共 ${entries.length} 项）`,
+    `<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px">勾选需要导入的主机，将归入「SSH Config」分组：</div><div class="sshcfg-list">${rowsHtml}</div>`,
+    '导入选中项',
+    async () => {
+      const chks = [...document.querySelectorAll('.sshcfg-chk:checked')];
+      if (!chks.length) { closeSubModal(); return; }
+      let ok = 0;
+      for (const chk of chks) {
+        const en = entries[parseInt(chk.dataset.idx, 10)];
+        if (!en) continue;
+        try {
+          await invoke('host_save', {
+            input: {
+              id: null,
+              label: en.label,
+              group_name: 'SSH Config',
+              hostname: en.hostname,
+              port: en.port,
+              username: en.username,
+              auth_type: en.key_path ? 'key' : 'password',
+              key_path: en.key_path || null,
+              secret: null,
+            },
+          });
+          ok++;
+        } catch (e) {}
+      }
+      closeSubModal();
+      await refreshHosts();
+      showToast(`已导入 ${ok} 台主机`, 'info');
+    }
+  );
+});
 
 /* ================= 主密码静态加密（Argon2id + AES-256-GCM） ================= */
 let vaultState = { enabled: false, unlocked: true };
