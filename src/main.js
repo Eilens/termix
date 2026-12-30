@@ -593,6 +593,7 @@ async function closeSession(id) {
   destroySessionDom(id);
   syncBroadcastUI();
   syncReconnectBanner();
+  syncMonitorUI();
   refreshHosts();
   if (sessions.size === 0) {
     activeSessionId = null;
@@ -1025,10 +1026,12 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
       if (!sess.disconnected) invoke('ssh_resize', { id, cols, rows });
     });
 
+    sess.utf8Decoder = new TextDecoder('utf-8', { fatal: false });
     sess.unlistenData = await listen(`ssh-data-${id}`, ev => {
       const rawBytes = fromBase64(ev.payload);
       if (highlightEnabled) {
-        const text = new TextDecoder('utf-8', { fatal: false }).decode(rawBytes);
+        // 使用流式 TextDecoder，防止中文等多字节 UTF-8 字符被拆包截断成乱码
+        const text = sess.utf8Decoder.decode(rawBytes, { stream: true });
         sess.term.write(highlightAnsiSafe(text));
       } else {
         sess.term.write(rawBytes);
@@ -2094,6 +2097,10 @@ async function sftpLoadDir(dir) {
           async () => {
             const nextName = $('sm-rename')?.value.trim();
             if (!nextName || nextName === en.name) { closeSubModal(); return; }
+            if (nextName.includes('/') || nextName.includes('\\')) {
+              showToast('名称不能包含 / 或 \\');
+              return;
+            }
             const newPath = (resolved === '/' ? '' : resolved.replace(/\/+$/, '')) + '/' + nextName;
             try {
               await invoke('sftp_rename', { hostId, oldPath: fullPath, newPath });

@@ -29,6 +29,24 @@ struct SessionStore(Arc<TokioMutex<HashMap<String, mpsc::Sender<ssh::SessionMsg>
 #[derive(Clone)]
 struct SessionReadyStore(Arc<TokioMutex<HashMap<String, Arc<tokio::sync::Notify>>>>);
 
+/// 监控采样连接缓存：host_id → 长驻 SSH Handle（避免每 3 秒重新做 TCP+KEX+Auth 握手）。
+#[derive(Clone, Default)]
+struct MonitorStore(
+    Arc<
+        TokioMutex<
+            HashMap<
+                i64,
+                Arc<
+                    TokioMutex<(
+                        russh::client::Handle<ssh::ClientHandler>,
+                        Vec<russh::client::Handle<ssh::ClientHandler>>,
+                    )>,
+                >,
+            >,
+        >,
+    >,
+);
+
 /// 运行中的端口转发任务：rule_id → JoinHandle。
 #[derive(Clone)]
 struct PfStore(Arc<TokioMutex<HashMap<i64, tauri::async_runtime::JoinHandle<()>>>>);
@@ -758,45 +776,73 @@ async fn monitor_sample(
     host_id: i64,
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
+    mon_store: State<'_, MonitorStore>,
 ) -> Result<Option<extras::MonitorSample>, String> {
-    let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
-    let mut visited = std::collections::HashSet::new();
-    visited.insert(host_id);
-    let (handle, keepers) = extras::connect_handle_with_jump(
-        db_state.0.clone(),
-        &vault_state,
-        &record.hostname,
-        record.port,
-        &record.username,
-        &auth,
-        record.jump_host_id,
-        None,
-        &mut visited,
-        0,
-    )
-    .await?;
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("打开监控通道失败: {e}"))?;
-    channel
-        .exec(true, extras::MONITOR_PROBE_CMD)
-        .await
-        .map_err(|e| format!("执行监控采样失败: {e}"))?;
-    let mut out = Vec::new();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                ChannelMsg::Eof | ChannelMsg::Close => break,
-                _ => {}
+    // 复用长连接 Handle；若通道打开失败则丢弃缓存并重连一次
+    for attempt in 0..2 {
+        let cached = mon_store.0.lock().await.get(&host_id).cloned();
+        let entry = match cached {
+            Some(e) if attempt == 0 => e,
+            _ => {
+                let (record, auth) = load_saved_auth(&db_state.0, &vault_state, host_id)?;
+                let mut visited = std::collections::HashSet::new();
+                visited.insert(host_id);
+                let pair = extras::connect_handle_with_jump(
+                    db_state.0.clone(),
+                    &vault_state,
+                    &record.hostname,
+                    record.port,
+                    &record.username,
+                    &auth,
+                    record.jump_host_id,
+                    None,
+                    &mut visited,
+                    0,
+                )
+                .await?;
+                let arc = Arc::new(TokioMutex::new(pair));
+                mon_store.0.lock().await.insert(host_id, arc.clone());
+                arc
             }
+        };
+
+        let ch_res = {
+            let guard = entry.lock().await;
+            guard.0.channel_open_session().await
+        };
+        let mut channel = match ch_res {
+            Ok(c) => c,
+            Err(_) if attempt == 0 => {
+                mon_store.0.lock().await.remove(&host_id);
+                continue;
+            }
+            Err(e) => {
+                mon_store.0.lock().await.remove(&host_id);
+                return Err(format!("打开监控通道失败: {e}"));
+            }
+        };
+
+        if let Err(e) = channel.exec(true, extras::MONITOR_PROBE_CMD).await {
+            mon_store.0.lock().await.remove(&host_id);
+            if attempt == 0 {
+                continue;
+            }
+            return Err(format!("执行监控采样失败: {e}"));
         }
-    })
-    .await;
-    drop(handle);
-    drop(keepers);
-    Ok(extras::parse_monitor_output(&String::from_utf8_lossy(&out)))
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while let Some(msg) = channel.wait().await {
+                match msg {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        return Ok(extras::parse_monitor_output(&String::from_utf8_lossy(&out)));
+    }
+    Ok(None)
 }
 
 // ---------- 主机簿 / Snippets JSON 导入导出备份 ----------
@@ -825,8 +871,8 @@ fn backup_import(
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
 ) -> Result<extras::BackupImportSummary, String> {
-    let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
-    extras::import_backup_json(&conn, &vault_state, &json_text)
+    let mut conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    extras::import_backup_json(&mut conn, &vault_state, &json_text)
 }
 
 /// 解析 OpenSSH `~/.ssh/config` 条目（用于一键导入主机簿）。
@@ -1959,7 +2005,9 @@ async fn host_delete(
     id: i64,
     state: State<'_, DbState>,
     pf_store: State<'_, PfStore>,
+    mon_store: State<'_, MonitorStore>,
 ) -> Result<(), String> {
+    mon_store.0.lock().await.remove(&id);
     let deleted_pf_ids = {
         let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
         db::delete_host(&conn, id)?
@@ -2363,6 +2411,7 @@ pub fn run() {
         .manage(vault::VaultState::default())
         .manage(SessionStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(SessionReadyStore(Arc::new(TokioMutex::new(HashMap::new()))))
+        .manage(MonitorStore::default())
         .manage(PfStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(ZmodemUploadStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .invoke_handler(tauri::generate_handler![
