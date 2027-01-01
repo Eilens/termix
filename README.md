@@ -23,7 +23,7 @@ Termix is a desktop SSH client for Windows, macOS, and Linux. Manage hosts, work
 | --- | --- |
 | Split panes & workspaces | Drag a session tab into the terminal area or use the split menu. Supports multiple isolated workspaces, resizable dividers (double-click to reset to 50/50), double-click pane badge to temporarily maximize, saved workspace templates, and one-click last-workspace restore on the **Hosts** page. |
 | Broadcast input | Click **Broadcast** to send typing and paste to visible panes when split (isolated to the active workspace), or all connected sessions after confirmation when not split. The button shows the target count. Disconnected or closing sessions cannot initiate broadcast. |
-| Reconnect | Keeps the tab and scrollback history on unexpected disconnects. Reconnecting inside a split replaces the dead pane in-place while preserving sibling panes and reusing the original display name. One-time bastion sessions must be relaunched from the bastion host. |
+| Reconnect | Keeps the tab and scrollback history on unexpected disconnects. Reconnecting inside a split replaces the dead pane in-place while preserving sibling panes and reusing the original display name. Optional per-host **auto-attach `tmux` session** (`[A-Za-z0-9._-]{1,64}`) reattaches smoothly on connect/reconnect and falls back to the default shell when `tmux` is not installed. One-time bastion sessions must be relaunched from the bastion host. |
 | Tab & paste safety | Middle-click closes a tab, `Ctrl+Shift+T` reopens the last closed saved/local tab (up to 10), `Ctrl+wheel` zooms terminal font size, and pasting multi-line text previews lines for confirmation before sending. |
 | Find & export logs | **Find** supports case sensitivity with `Enter` / `Shift+Enter` to jump between matches. **Export** saves text still in the current buffer as a `.log` file in your Downloads folder. |
 | Keyword highlighting | **Highlight** marks error, warning, and success keywords as well as IPv4 addresses. Uses xterm.js decorations and skips cells that already have styling as well as the alternate screen. |
@@ -72,12 +72,12 @@ When `lrzsz` is installed on the remote host, run `rz` in the SSH terminal to up
 
 ## Backup & Migration
 
-In **Settings → Backup & Migration**, click **Export Backup**. On the target device, click **Import Backup** and choose the `termix-backup-*.json` file in your Downloads folder.
+In **Settings → Backup & Migration**, click **Export Backup**. You can optionally set an **encryption password** (at least 6 characters) to export an **AES-256-GCM + Argon2id** encrypted `termix-backup-*.enc.json` file (strongly recommended when **Include passwords** is checked). On the target device, click **Import Backup** and choose the `.enc.json` or legacy plaintext `.json` file; encrypted backups prompt for the password before importing.
 
 | Data | JSON backup behavior |
 | --- | --- |
 | Hosts, groups, jump host links, snippets | Included by default. Import remaps jump host IDs and merges by address, port, username, and jump host. Existing hosts and their credentials are left untouched. |
-| Host passwords & private key passphrases | Excluded by default. Checking **Include passwords** writes them in **plaintext** to the JSON file, even if master password encryption is enabled. |
+| Host passwords & private key passphrases | Excluded by default. Checking **Include passwords** writes them inside the encrypted envelope if a backup password is set; leaving the backup password blank warns before writing **plaintext** JSON. |
 | Private key files | Only the file path is saved. Copy private keys separately and verify paths after migration. |
 | Standalone Keychain entries, known host fingerprints, port forwarding rules, logs, app settings | Excluded. Reconfigure or verify these separately on the new device. |
 

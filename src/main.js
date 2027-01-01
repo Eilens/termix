@@ -1574,7 +1574,7 @@ async function duplicateSession(id, opts = {}) {
     }
     const baseName = preferredBase || s.baseName || stripSessionSuffix(s.name);
     return establishConnect(
-      connId => invoke('ssh_connect', { host: m.host, port: m.port || 22, username: m.username || 'root', auth: m.auth, jumpHostId: m.jumpHostId ?? null, forwardAgent: !!m.forwardAgent, connId }),
+      connId => invoke('ssh_connect', { host: m.host, port: m.port || 22, username: m.username || 'root', auth: m.auth, jumpHostId: m.jumpHostId ?? null, forwardAgent: !!m.forwardAgent, tmuxSession: m.tmuxSession || null, connId }),
       baseName,
       m,
       {
@@ -3054,7 +3054,7 @@ function makeHostCard(h, isRecent) {
     `<div class="card-icon-block ${ic.cls}">${ic.svg}</div>` +
     '<div class="card-main">' +
     `<h3>${escapeHtml(h.label || h.hostname)}${tagHtml}</h3>` +
-    `<p>ssh, ${escapeHtml(h.username)}${h.port !== 22 ? ':' + h.port : ''}${h.auth_type === 'key' ? ' · key' : h.auth_type === 'agent' ? ' · agent' : h.auth_type === 'keyboard_interactive' ? ' · mfa' : ''}${h.forward_agent ? ' · -A' : ''}</p>` +
+    `<p>ssh, ${escapeHtml(h.username)}${h.port !== 22 ? ':' + h.port : ''}${h.auth_type === 'key' ? ' · key' : h.auth_type === 'agent' ? ' · agent' : h.auth_type === 'keyboard_interactive' ? ' · mfa' : ''}${h.forward_agent ? ' · -A' : ''}${h.tmux_session ? ` · tmux:${escapeHtml(h.tmux_session)}` : ''}</p>` +
     when +
     '</div>' +
     '<div class="card-actions">' +
@@ -3201,6 +3201,7 @@ function openModalForNew() {
   $('f-port').value = '22';
   populateJumpHostSelect(null, null);
   if ($('f-forward-agent')) $('f-forward-agent').checked = false;
+  if ($('f-tmux-session')) $('f-tmux-session').value = '';
   document.querySelector('input[name=f-auth][value=password]').checked = true;
   syncAuthRows('password');
   clearModalError();
@@ -3219,6 +3220,7 @@ function openModalForConnect(h, hint) {
   $('f-keypath').value = h.key_path || '';
   populateJumpHostSelect(h.id, h.jump_host_id || null);
   if ($('f-forward-agent')) $('f-forward-agent').checked = !!h.forward_agent;
+  if ($('f-tmux-session')) $('f-tmux-session').value = h.tmux_session || '';
   const auth = normalizeAuthType(h.auth_type);
   document.querySelector(`input[name=f-auth][value=${auth}]`).checked = true;
   syncAuthRows(auth);
@@ -3241,6 +3243,7 @@ function openModalForEdit(h) {
   $('f-keypath').value = h.key_path || '';
   populateJumpHostSelect(h.id, h.jump_host_id || null);
   if ($('f-forward-agent')) $('f-forward-agent').checked = !!h.forward_agent;
+  if ($('f-tmux-session')) $('f-tmux-session').value = h.tmux_session || '';
   const auth = normalizeAuthType(h.auth_type);
   document.querySelector(`input[name=f-auth][value=${auth}]`).checked = true;
   syncAuthRows(auth);
@@ -3256,6 +3259,7 @@ function openModalForQuick(user, host, port) {
   $('f-port').value = port || '22';
   populateJumpHostSelect(null, null);
   if ($('f-forward-agent')) $('f-forward-agent').checked = false;
+  if ($('f-tmux-session')) $('f-tmux-session').value = '';
   document.querySelector('input[name=f-auth][value=password]').checked = true;
   syncAuthRows('password');
   clearModalError();
@@ -3281,6 +3285,7 @@ function readModalInput() {
     key_path: authType === 'key' ? $('f-keypath').value.trim() : null,
     jump_host_id: $('f-jump-host')?.value ? parseInt($('f-jump-host').value, 10) : null,
     forward_agent: !!$('f-forward-agent')?.checked,
+    tmux_session: $('f-tmux-session')?.value?.trim() || null,
     secret: $('f-password').value || null,
   };
 }
@@ -3334,10 +3339,11 @@ async function doModalConnect() {
     const modalInput = readModalInput();
     const jumpHostId = modalInput.jump_host_id;
     const forwardAgent = modalInput.forward_agent;
+    const tmuxSession = modalInput.tmux_session;
     await establishConnect(
-      connId => invoke('ssh_connect', { host: hostname, port, username, auth, jumpHostId, forwardAgent, connId }),
+      connId => invoke('ssh_connect', { host: hostname, port, username, auth, jumpHostId, forwardAgent, tmuxSession, connId }),
       `${username}@${hostname}`,
-      { kind: 'quick', host: hostname, port, username, auth, jumpHostId, forwardAgent },
+      { kind: 'quick', host: hostname, port, username, auth, jumpHostId, forwardAgent, tmuxSession },
       {
         subtitle: `SSH ${username}@${hostname}:${port}`,
         icon: pickHostIcon({ label: hostname, hostname }),
@@ -7693,15 +7699,64 @@ $('btn-term-monitor')?.addEventListener('click', () => {
   syncMonitorUI();
 });
 
-// ---- 主机簿 / Snippets JSON 备份导出与导入 ----
-$('btn-backup-export')?.addEventListener('click', async () => {
-  const includeSecrets = !!$('backup-inc-secrets')?.checked;
+// ---- 主机簿 / Snippets JSON 备份导出与导入（支持 AES-256-GCM 加密备份） ----
+function isEncryptedBackupText(text) {
   try {
-    const savedPath = await invoke('backup_export', { includeSecrets });
-    showToast(`备份已导出：${savedPath}${includeSecrets ? '（含密码，请妥善保管）' : '（已脱敏不含密码）'}`, 'info');
-  } catch (err) {
-    showToast(`导出失败：${err}`);
+    const parsed = JSON.parse(String(text || ''));
+    return parsed?.format === 'termix-encrypted-backup-v1';
+  } catch {
+    return false;
   }
+}
+
+$('btn-backup-export')?.addEventListener('click', () => {
+  const includeSecrets = !!$('backup-inc-secrets')?.checked;
+  const warnHtml = includeSecrets
+    ? '<div style="font-size:12px;color:#fbbf24;margin-bottom:10px">已勾选「含密码」。强烈建议设置备份加密密码（AES-256-GCM + Argon2id），留空将以明文 JSON 导出。</div>'
+    : '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">可选设置加密密码保护备份文件（至少 6 位）；留空则导出未加密 JSON（不含密码）。</div>';
+  openSubModal(
+    '导出备份',
+    warnHtml +
+    '<label>备份加密密码（可选）<input id="bak-exp-pw" type="password" autocomplete="new-password" placeholder="留空则导出明文 JSON"></label>' +
+    '<label>确认密码<input id="bak-exp-pw2" type="password" autocomplete="new-password" placeholder="再次输入加密密码"></label>',
+    '导出',
+    async () => {
+      const pw = $('bak-exp-pw')?.value || '';
+      const pw2 = $('bak-exp-pw2')?.value || '';
+      if (pw && pw.length < 6) {
+        showToast('备份加密密码至少需要 6 个字符');
+        return;
+      }
+      if (pw !== pw2) {
+        showToast('两次输入的备份密码不一致');
+        return;
+      }
+      if (!pw && includeSecrets) {
+        const ok = await showConfirm({
+          title: '确认明文导出密码？',
+          message: '未设置备份加密密码，主机密码与私钥口令将以明文写入 JSON 文件。',
+          confirmText: '仍要明文导出',
+          cancelText: '返回设置密码',
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      try {
+        const savedPath = await invoke('backup_export', {
+          includeSecrets,
+          passphrase: pw || null,
+        });
+        closeSubModal();
+        showToast(
+          `备份已导出：${savedPath}${pw ? '（AES-256-GCM 已加密）' : includeSecrets ? '（明文含密码，请妥善保管）' : '（已脱敏不含密码）'}`,
+          'info'
+        );
+      } catch (err) {
+        showToast(`导出失败：${err}`);
+      }
+    }
+  );
+  setTimeout(() => $('bak-exp-pw')?.focus(), 50);
 });
 
 $('btn-backup-import')?.addEventListener('click', () => $('backup-file-input')?.click());
@@ -7711,7 +7766,35 @@ $('backup-file-input')?.addEventListener('change', async e => {
   if (!file) return;
   try {
     const jsonText = await file.text();
-    const res = await invoke('backup_import', { jsonText });
+    if (isEncryptedBackupText(jsonText)) {
+      openSubModal(
+        '解密加密备份',
+        '<div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">检测到 AES-256-GCM 加密备份文件（<code>.enc.json</code>），请输入导出时设置的密码。</div>' +
+        '<label>备份密码<input id="bak-imp-pw" type="password" autocomplete="off" placeholder="输入备份解密密码"></label>',
+        '解密并导入',
+        async () => {
+          const pw = $('bak-imp-pw')?.value || '';
+          if (!pw) { showToast('请输入备份密码'); return; }
+          try {
+            const res = await invoke('backup_import', { jsonText, passphrase: pw });
+            closeSubModal();
+            await refreshHosts();
+            showToast(`加密备份导入完成：新增分组 ${res.groups_added}、主机 ${res.hosts_added}、Snippets ${res.snippets_added}`, 'info');
+          } catch (err) {
+            showToast(`导入失败：${err}`);
+          }
+        }
+      );
+      setTimeout(() => {
+        const inp = $('bak-imp-pw');
+        inp?.focus();
+        inp?.addEventListener('keydown', ev => {
+          if (ev.key === 'Enter') { ev.preventDefault(); $('sub-modal-ok')?.click(); }
+        });
+      }, 50);
+      return;
+    }
+    const res = await invoke('backup_import', { jsonText, passphrase: null });
     await refreshHosts();
     showToast(`导入完成：新增分组 ${res.groups_added}、主机 ${res.hosts_added}、Snippets ${res.snippets_added}`, 'info');
   } catch (err) {
@@ -7763,7 +7846,7 @@ function parseCsvRows(text) {
 }
 
 function buildHostsCsv(hosts = allHosts) {
-  const header = ['label', 'group', 'hostname', 'port', 'username', 'auth_type', 'key_path', 'starred', 'tag', 'tag_color', 'forward_agent'];
+  const header = ['label', 'group', 'hostname', 'port', 'username', 'auth_type', 'key_path', 'starred', 'tag', 'tag_color', 'forward_agent', 'tmux_session'];
   const lines = [header.join(',')];
   hosts.forEach(h => {
     const hm = getHostMeta(h.id);
@@ -7779,6 +7862,7 @@ function buildHostsCsv(hosts = allHosts) {
       hm.tag || '',
       hm.color || '',
       h.forward_agent ? '1' : '0',
+      h.tmux_session || '',
     ].map(csvEscapeCell).join(','));
   });
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
@@ -7820,6 +7904,7 @@ function parseHostsCsv(csvText) {
       auth_type,
       key_path: auth_type === 'key' ? (keyPath || null) : null,
       forward_agent: fwdRaw === '1' || fwdRaw === 'true' || fwdRaw === 'yes',
+      tmux_session: get('tmux_session') || null,
       starred: starredRaw === '1' || starredRaw === 'true' || starredRaw === 'yes',
       tag: get('tag'),
       tag_color: get('tag_color'),
@@ -7873,6 +7958,7 @@ $('csv-file-input')?.addEventListener('change', async e => {
           key_path: item.key_path,
           jump_host_id: null,
           forward_agent: !!item.forward_agent,
+          tmux_session: item.tmux_session || null,
           secret: null,
         },
       });

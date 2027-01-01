@@ -7,6 +7,8 @@
 use crate::db;
 use crate::ssh::{Auth, ClientHandler, ProgressCb, SharedDb, SshSession};
 use crate::vault;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use russh::client::Handle;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
@@ -1120,6 +1122,8 @@ pub struct BackupHost {
     #[serde(default)]
     pub forward_agent: bool,
     #[serde(default)]
+    pub tmux_session: Option<String>,
+    #[serde(default)]
     pub secret: Option<String>,
 }
 
@@ -1146,6 +1150,85 @@ pub struct BackupImportSummary {
     pub groups_added: usize,
     pub hosts_added: usize,
     pub snippets_added: usize,
+}
+
+pub const ENCRYPTED_BACKUP_FORMAT: &str = "termix-encrypted-backup-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptedBackupEnvelope {
+    pub app: String,
+    pub format: String,
+    pub kdf: String,
+    pub salt: String,
+    pub cipher: String,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub includes_secrets: bool,
+    pub exported_at: i64,
+}
+
+pub fn is_encrypted_backup(json_text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json_text)
+        .ok()
+        .and_then(|v| v.get("format")?.as_str().map(|s| s == ENCRYPTED_BACKUP_FORMAT))
+        .unwrap_or(false)
+}
+
+/// 生成密码保护的 AES-256-GCM + Argon2id 加密备份 JSON（`.enc.json`）。
+pub fn build_encrypted_backup_json(
+    conn: &rusqlite::Connection,
+    vault_state: &vault::VaultState,
+    include_secrets: bool,
+    passphrase: &str,
+) -> Result<String, String> {
+    let plaintext = zeroize::Zeroizing::new(build_backup_json(conn, vault_state, include_secrets)?);
+    let (salt, nonce, ciphertext) =
+        vault::encrypt_bytes_with_password(passphrase, plaintext.as_bytes())?;
+    let envelope = EncryptedBackupEnvelope {
+        app: "Termix".to_string(),
+        format: ENCRYPTED_BACKUP_FORMAT.to_string(),
+        kdf: "argon2id".to_string(),
+        salt: B64.encode(salt),
+        cipher: "aes-256-gcm".to_string(),
+        nonce: B64.encode(nonce),
+        ciphertext: B64.encode(ciphertext),
+        includes_secrets: include_secrets,
+        exported_at: db::now_ts(),
+    };
+    serde_json::to_string_pretty(&envelope).map_err(|e| format!("序列化加密备份失败: {e}"))
+}
+
+/// 导入明文或加密备份 JSON（加密信封需要提供正确 `passphrase`）。
+pub fn import_backup_json_with_password(
+    conn: &mut rusqlite::Connection,
+    vault_state: &vault::VaultState,
+    json_text: &str,
+    passphrase: Option<&str>,
+) -> Result<BackupImportSummary, String> {
+    if !is_encrypted_backup(json_text) {
+        return import_backup_json(conn, vault_state, json_text);
+    }
+    let env: EncryptedBackupEnvelope =
+        serde_json::from_str(json_text).map_err(|e| format!("解析加密备份信封失败: {e}"))?;
+    if env.kdf != "argon2id" || env.cipher != "aes-256-gcm" {
+        return Err("不支持的加密备份算法版本".to_string());
+    }
+    let pw = passphrase
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "此备份已加密，请输入备份密码".to_string())?;
+    let salt = B64
+        .decode(env.salt.as_bytes())
+        .map_err(|_| "备份盐值格式损坏".to_string())?;
+    let nonce = B64
+        .decode(env.nonce.as_bytes())
+        .map_err(|_| "备份 nonce 格式损坏".to_string())?;
+    let ct = B64
+        .decode(env.ciphertext.as_bytes())
+        .map_err(|_| "备份密文格式损坏".to_string())?;
+    let plain_bytes = vault::decrypt_bytes_with_password(pw, &salt, &nonce, &ct)?;
+    let plain_text = std::str::from_utf8(plain_bytes.as_slice())
+        .map_err(|_| "解密后的备份不是有效的 UTF-8 JSON".to_string())?;
+    import_backup_json(conn, vault_state, plain_text)
 }
 
 pub fn build_backup_json(
@@ -1176,6 +1259,7 @@ pub fn build_backup_json(
             auth_type: h.auth_type,
             key_path: h.key_path,
             forward_agent: h.forward_agent,
+            tmux_session: h.tmux_session,
             secret,
         });
     }
@@ -1302,6 +1386,7 @@ pub fn import_backup_json(
                 key_path: h.key_path,
                 jump_host_id,
                 forward_agent: h.forward_agent,
+                tmux_session: h.tmux_session,
                 secret: None,
             };
             let new_id = db::save_host(&tx, &input)?;
@@ -1434,6 +1519,7 @@ mod tests {
             key_path: None,
             jump_host_id: None,
             forward_agent: false,
+            tmux_session: None,
             secret: None,
         };
         let gateway = db::save_host(&source, &input).unwrap();
@@ -1603,6 +1689,7 @@ mod tests {
                 key_path: None,
                 jump_host_id: None,
                 forward_agent: false,
+                tmux_session: None,
                 secret: None,
             },
         )
@@ -1644,5 +1731,84 @@ mod tests {
         drop(conn2);
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(&db_path2);
+    }
+
+    #[test]
+    fn encrypted_backup_roundtrip_and_tamper_rejection() {
+        let src = db::init(std::path::Path::new(":memory:")).unwrap();
+        let vs = vault::VaultState::default();
+        let gw_id = db::save_host(
+            &src,
+            &db::HostInput {
+                id: None,
+                label: "Bastion".into(),
+                group_name: "Ops".into(),
+                hostname: "gw.example.com".into(),
+                port: 22,
+                username: "ops".into(),
+                auth_type: "password".into(),
+                key_path: None,
+                jump_host_id: None,
+                forward_agent: true,
+                tmux_session: None,
+                secret: None,
+            },
+        )
+        .unwrap();
+        db::set_secret(&src, gw_id, "top-secret-99").unwrap();
+
+        // Short password rejected
+        assert!(build_encrypted_backup_json(&src, &vs, true, "12345").is_err());
+
+        let enc = build_encrypted_backup_json(&src, &vs, true, "strong-backup-pw").unwrap();
+        assert!(is_encrypted_backup(&enc));
+        assert!(!enc.contains("top-secret-99"));
+        assert!(!enc.contains("gw.example.com"));
+
+        // Missing password & wrong password rejected without writing anything
+        let mut dst = db::init(std::path::Path::new(":memory:")).unwrap();
+        assert!(import_backup_json_with_password(&mut dst, &vs, &enc, None).is_err());
+        assert!(import_backup_json_with_password(&mut dst, &vs, &enc, Some("wrong-pw")).is_err());
+        assert_eq!(db::list_hosts(&dst).unwrap().len(), 0);
+
+        // Tampered ciphertext rejected
+        let mut env: EncryptedBackupEnvelope = serde_json::from_str(&enc).unwrap();
+        let mut raw_ct = B64.decode(env.ciphertext.as_bytes()).unwrap();
+        raw_ct[0] ^= 0x01;
+        env.ciphertext = B64.encode(raw_ct);
+        let tampered = serde_json::to_string(&env).unwrap();
+        assert!(import_backup_json_with_password(
+            &mut dst,
+            &vs,
+            &tampered,
+            Some("strong-backup-pw")
+        )
+        .is_err());
+        assert_eq!(db::list_hosts(&dst).unwrap().len(), 0);
+
+        // Valid password restores host, forward_agent flag, and secret
+        let sum = import_backup_json_with_password(
+            &mut dst,
+            &vs,
+            &enc,
+            Some("strong-backup-pw"),
+        )
+        .unwrap();
+        assert_eq!(sum.hosts_added, 1);
+        let hosts = db::list_hosts(&dst).unwrap();
+        assert_eq!(hosts[0].hostname, "gw.example.com");
+        assert!(hosts[0].forward_agent);
+        assert_eq!(
+            db::get_secret(&dst, hosts[0].id).unwrap().as_deref(),
+            Some("top-secret-99")
+        );
+
+        // Backward compatibility: plaintext backup still imports cleanly
+        let plain = build_backup_json(&src, &vs, false).unwrap();
+        assert!(!is_encrypted_backup(&plain));
+        let mut dst2 = db::init(std::path::Path::new(":memory:")).unwrap();
+        let sum_plain = import_backup_json_with_password(&mut dst2, &vs, &plain, None).unwrap();
+        assert_eq!(sum_plain.hosts_added, 1);
+        assert!(db::get_secret(&dst2, 1).unwrap().is_none());
     }
 }

@@ -184,8 +184,13 @@ async fn connect_core(
     host_id: Option<i64>,
     jump_host_id: Option<i64>,
     forward_agent: bool,
+    tmux_session: Option<String>,
     conn_id: Option<String>,
 ) -> Result<String, String> {
+    let tmux_cmd = match ssh::sanitize_tmux_session_name(tmux_session.as_deref())? {
+        Some(name) => Some(ssh::build_tmux_attach_command(&name)?),
+        None => None,
+    };
     let target_label = format!("{username}@{host}:{port}");
     log_event(&db, "info", &target_label, "正在建立 SSH 连接…");
     let progress: Option<ssh::ProgressCb> = conn_id.clone().map(|cid| {
@@ -313,6 +318,10 @@ async fn connect_core(
         let app = app.clone();
         let _ = tokio::time::timeout(std::time::Duration::from_millis(800), ready.notified()).await;
         ready_store_c.0.lock().await.remove(&sid);
+        if let Some(cmd) = tmux_cmd {
+            let _ = tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            let _ = channel.data_bytes(cmd.into_bytes()).await;
+        }
         let mut detector = zmodem::Detector::default();
         loop {
             tokio::select! {
@@ -377,6 +386,7 @@ async fn ssh_connect(
     auth: Auth,
     jump_host_id: Option<i64>,
     forward_agent: Option<bool>,
+    tmux_session: Option<String>,
     conn_id: Option<String>,
     app: AppHandle,
     session_state: State<'_, SessionStore>,
@@ -394,6 +404,7 @@ async fn ssh_connect(
     }?;
 
     let forward_agent = forward_agent.unwrap_or(false);
+    let clean_tmux = ssh::sanitize_tmux_session_name(tmux_session.as_deref())?;
     let session_id = connect_core(
         app,
         session_state,
@@ -408,6 +419,7 @@ async fn ssh_connect(
         existing_id,
         jump_host_id,
         forward_agent,
+        clean_tmux.clone(),
         conn_id,
     )
     .await?;
@@ -437,6 +449,7 @@ async fn ssh_connect(
             key_path,
             jump_host_id,
             forward_agent,
+            tmux_session: clean_tmux,
             secret,
         };
         if let Ok(conn) = db_state.0.lock() {
@@ -535,6 +548,7 @@ async fn bastion_connect_pending(
         None,
         None,
         false,
+        None,
         conn_id,
     )
     .await
@@ -568,6 +582,7 @@ async fn ssh_connect_saved(
         Some(host_id),
         record.jump_host_id,
         record.forward_agent,
+        record.tmux_session,
         conn_id,
     )
     .await
@@ -969,16 +984,31 @@ async fn ops_inspect(
 #[tauri::command]
 fn backup_export(
     include_secrets: bool,
+    passphrase: Option<String>,
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
 ) -> Result<String, String> {
-    let json = {
+    let pw = passphrase
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (json, ext) = {
         let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
-        extras::build_backup_json(&conn, &vault_state, include_secrets)?
+        if let Some(p) = pw {
+            (
+                extras::build_encrypted_backup_json(&conn, &vault_state, include_secrets, p)?,
+                "enc.json",
+            )
+        } else {
+            (
+                extras::build_backup_json(&conn, &vault_state, include_secrets)?,
+                "json",
+            )
+        }
     };
     let dir = zmodem::downloads_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建导出目录失败: {e}"))?;
-    let filename = format!("termix-backup-{}.json", db::now_ts());
+    let filename = format!("termix-backup-{}.{ext}", db::now_ts());
     let path = zmodem::unique_download_path(&dir, &filename);
     std::fs::write(&path, json.as_bytes()).map_err(|e| format!("写入备份文件失败: {e}"))?;
     Ok(path.to_string_lossy().to_string())
@@ -987,11 +1017,12 @@ fn backup_export(
 #[tauri::command]
 fn backup_import(
     json_text: String,
+    passphrase: Option<String>,
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
 ) -> Result<extras::BackupImportSummary, String> {
     let mut conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
-    extras::import_backup_json(&mut conn, &vault_state, &json_text)
+    extras::import_backup_json_with_password(&mut conn, &vault_state, &json_text, passphrase.as_deref())
 }
 
 /// 解析 OpenSSH `~/.ssh/config` 条目（用于一键导入主机簿）。
@@ -2125,10 +2156,11 @@ fn host_list(state: State<'_, DbState>) -> Result<Vec<db::HostRecord>, String> {
 
 #[tauri::command]
 fn host_save(
-    input: db::HostInput,
+    mut input: db::HostInput,
     state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
 ) -> Result<i64, String> {
+    input.tmux_session = ssh::sanitize_tmux_session_name(input.tmux_session.as_deref())?;
     let id = {
         let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
         db::save_host(&conn, &input)?

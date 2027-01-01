@@ -119,6 +119,32 @@ async fn open_local_agent_stream() -> Result<tokio::net::UnixStream, String> {
         .map_err(|e| format!("无法连接 SSH Agent ({sock}): {e}"))
 }
 
+/// 校验并规范化可选的远程 `tmux` 会话名（仅允许 `[A-Za-z0-9._-]{1,64}`，杜绝命令注入）。
+pub fn sanitize_tmux_session_name(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.len() > 64 {
+        return Err("tmux 会话名长度不能超过 64 个字符".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+    {
+        return Err("tmux 会话名仅允许字母、数字、点(.)、下划线(_)和短横线(-)".into());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// 生成安全的前导空格 POSIX sh 自动接入命令（远端未安装 tmux 时平滑回退到默认 shell）。
+pub fn build_tmux_attach_command(session_name: &str) -> Result<String, String> {
+    let safe = sanitize_tmux_session_name(Some(session_name))?
+        .ok_or_else(|| "tmux 会话名不能为空".to_string())?;
+    Ok(format!(
+        " command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s '{safe}' || echo '[Termix] tmux not found, continuing with default shell'\n"
+    ))
+}
+
 /// 展开路径开头的 `~` / `~/` / `~\` 为当前用户主目录（兼容 macOS/Linux/Windows）。
 pub fn expand_tilde(path: &str) -> std::path::PathBuf {
     let trimmed = path.trim();
@@ -1123,5 +1149,26 @@ mod tests {
             true,
         );
         assert!(enabled_h.allow_agent_forward);
+    }
+
+    #[test]
+    fn tmux_session_name_validation_blocks_injection() {
+        assert_eq!(sanitize_tmux_session_name(None).unwrap(), None);
+        assert_eq!(sanitize_tmux_session_name(Some("   ")).unwrap(), None);
+        assert_eq!(
+            sanitize_tmux_session_name(Some(" prod_main-1.0 ")).unwrap().as_deref(),
+            Some("prod_main-1.0")
+        );
+        let cmd = build_tmux_attach_command("main").unwrap();
+        assert!(cmd.starts_with(' '));
+        assert!(cmd.contains("exec tmux new-session -A -s 'main'"));
+        assert!(cmd.contains("command -v tmux"));
+
+        for bad in ["main; rm -rf /", "a'b", "a b", "../x", "$(id)", &("a".repeat(65))] {
+            assert!(
+                sanitize_tmux_session_name(Some(bad)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

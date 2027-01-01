@@ -883,12 +883,13 @@ test('CSV export/import handles Excel BOM, quotes, formula neutralization, and m
   assert.deepEqual(JSON.parse(JSON.stringify(ctx.parseHostsCsv('foo,bar\n1,2'))), []);
 
   const agentParsed = JSON.parse(JSON.stringify(ctx.parseHostsCsv(
-    'label,group,hostname,port,username,auth_type,key_path,forward_agent\nAgentBox,Prod,10.0.0.9,22,ops,agent,~/.ssh/ignored,1'
+    'label,group,hostname,port,username,auth_type,key_path,forward_agent,tmux_session\nAgentBox,Prod,10.0.0.9,22,ops,agent,~/.ssh/ignored,1,prod-main'
   )));
   assert.equal(agentParsed.length, 1);
   assert.equal(agentParsed[0].auth_type, 'agent');
   assert.equal(agentParsed[0].key_path, null);
   assert.equal(agentParsed[0].forward_agent, true);
+  assert.equal(agentParsed[0].tmux_session, 'prod-main');
 });
 
 test('syncAuthRows toggles agent status row and probes ssh_agent_status', async () => {
@@ -951,4 +952,11 @@ test('handleAuthPromptEvent queues challenges, submits answers, and cancels clea
   assert.equal(pending[1].cmd, 'ssh_auth_prompt_respond');
   assert.equal(pending[1].args.requestId, 'ap-2');
   assert.equal(pending[1].args.responses, null);
+});
+
+test('isEncryptedBackupText identifies encrypted backup envelopes safely', () => {
+  const { ctx } = fixture();
+  assert.equal(ctx.isEncryptedBackupText('{"format":"termix-encrypted-backup-v1"}'), true);
+  assert.equal(ctx.isEncryptedBackupText('{"app":"Termix","hosts":[]}'), false);
+  assert.equal(ctx.isEncryptedBackupText('not json'), false);
 });

@@ -332,7 +332,7 @@ async fn saved_host_connects_through_two_jumps() {
             let id = db::save_host(&conn, &db::HostInput {
                 id: None, label: label.into(), hostname: "127.0.0.1".into(),
                 username: TEST_USER.into(), port: rig.port, group_name: "test".into(),
-                auth_type: "password".into(), secret: None, key_path: None, jump_host_id, forward_agent: false,
+                auth_type: "password".into(), secret: None, key_path: None, jump_host_id, forward_agent: false, tmux_session: None,
             }).unwrap();
             db::set_secret(&conn, id, TEST_PASS).unwrap();
             jump_host_id = Some(id);
@@ -480,6 +480,7 @@ fn test_hostbook_crud() {
         key_path: None,
         jump_host_id: None,
         forward_agent: false,
+        tmux_session: None,
         secret: Some("never-stored-here".into()),
     };
     let id = termix_lib::db::save_host(&conn, &input).unwrap();
@@ -507,6 +508,7 @@ fn test_hostbook_crud() {
         key_path: Some("/path/to/key".into()),
         jump_host_id: None,
         forward_agent: true,
+        tmux_session: Some("ops-main".into()),
         secret: None,
     };
     termix_lib::db::save_host(&conn, &updated).unwrap();
@@ -515,6 +517,7 @@ fn test_hostbook_crud() {
     assert_eq!(got2.hostname, "192.0.2.11");
     assert_eq!(got2.key_path.as_deref(), Some("/path/to/key"));
     assert_eq!(got2.forward_agent, true);
+    assert_eq!(got2.tmux_session.as_deref(), Some("ops-main"));
     println!("[OK] 更新主机生效");
 
     termix_lib::db::delete_host(&conn, id).unwrap();

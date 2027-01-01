@@ -157,6 +157,56 @@ pub fn decrypt_str(key: &[u8; 32], stored: &str) -> Result<String, String> {
     String::from_utf8(plain).map_err(|_| "解密结果不是有效的 UTF-8 文本".to_string())
 }
 
+/// 使用独立密码（Argon2id + AES-256-GCM）加密任意字节数据，返回 `(salt, nonce, ciphertext)`。
+pub fn encrypt_bytes_with_password(
+    password: &str,
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), String> {
+    if password.chars().count() < 6 {
+        return Err("备份加密密码至少需要 6 个字符".to_string());
+    }
+    let salt = random_bytes::<SALT_LEN>()?;
+    let nonce_bytes = random_bytes::<NONCE_LEN>()?;
+    let key = derive_key(password, &salt)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
+        .map_err(|e| format!("初始化 AES-256-GCM 失败: {e}"))?;
+    let nonce = Nonce::from(nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(&nonce, plaintext)
+        .map_err(|_| "加密备份数据失败".to_string())?;
+    Ok((salt.to_vec(), nonce_bytes.to_vec(), ciphertext))
+}
+
+/// 使用独立密码解密 Argon2id + AES-256-GCM 密文，返回自动清零的明文缓冲。
+pub fn decrypt_bytes_with_password(
+    password: &str,
+    salt: &[u8],
+    nonce: &[u8],
+    ciphertext: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    if password.is_empty() {
+        return Err("请输入备份解密密码".to_string());
+    }
+    if salt.len() != SALT_LEN {
+        return Err("备份盐值长度非法".to_string());
+    }
+    if nonce.len() != NONCE_LEN {
+        return Err("备份 nonce 长度非法".to_string());
+    }
+    if ciphertext.len() < 16 {
+        return Err("备份密文长度非法".to_string());
+    }
+    let key = derive_key(password, salt)?;
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
+        .map_err(|e| format!("初始化 AES-256-GCM 失败: {e}"))?;
+    let mut nonce_arr = [0u8; NONCE_LEN];
+    nonce_arr.copy_from_slice(nonce);
+    let plain = cipher
+        .decrypt(&Nonce::from(nonce_arr), ciphertext)
+        .map_err(|_| "解密失败：备份密码错误或文件已损坏".to_string())?;
+    Ok(Zeroizing::new(plain))
+}
+
 fn verify_password_with_db(conn: &Connection, password: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     if !is_enabled(conn) {
         return Err("尚未启用主密码加密".to_string());

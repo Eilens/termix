@@ -764,7 +764,7 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
               <div class="setting-row">
                 <div>
                   <div class="setting-label">主机簿 / 分组 / Snippets 导入导出</div>
-                  <div class="setting-desc">导出为 JSON 到下载目录；默认不含明文密码，可按需勾选包含</div>
+                  <div class="setting-desc">导出为 JSON 或 AES-256-GCM 加密备份（<code>.enc.json</code>）到下载目录；含密码时建议设置备份密码</div>
                 </div>
                 <div class="setting-ctrl">
                   <label class="inline-check"><input id="backup-inc-secrets" type="checkbox"> 含密码</label>
@@ -859,6 +859,9 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
         <span>启用 SSH Agent 转发（<code>-A</code>）</span>
       </label>
       <div class="agent-forward-hint">仅在完全信任的主机上开启：远端 root 可在会话期间借用 Agent 签名（无法导出私钥）。Windows 需 OpenSSH Agent / 1Password 管道，macOS/Linux 需 <code>SSH_AUTH_SOCK</code>。</div>
+    </div>
+    <div>
+      <label>自动接入 tmux 会话（可选，仅支持字母/数字/._-）<input id="f-tmux-session" type="text" placeholder="例如：main（断线重连自动恢复原会话，留空进入普通 shell）" maxlength="64"></label>
     </div>
     <div class="modal-actions">
       <button id="modal-connect" class="btn-primary">连接</button>
