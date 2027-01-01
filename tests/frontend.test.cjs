@@ -808,3 +808,27 @@ test('hostMeta persists stars and environment tags and styles active session tab
   assert.equal(run('Object.keys(getHostMeta(42)).length'), 0);
   assert.equal(run("sessions.get('s1').tabEl.classList.contains('has-env')"), false);
 });
+
+test('auto-reconnect schedules capped backoff countdowns and cancels cleanly', () => {
+  const { $, ctx, run } = fixture();
+  run(`
+    sessions.set('s1', { name: 'Prod', disconnected: true, manualClose: false, meta: { kind: 'saved', host: { id: 1 } } });
+    sessions.set('b1', { name: 'Bastion', disconnected: true, manualClose: false, meta: { kind: 'bastion' } });
+    activeSessionId = 's1';
+  `);
+  ctx.scheduleAutoReconnect('b1');
+  assert.equal(run('autoReconnectState.has("b1")'), false);
+
+  ctx.scheduleAutoReconnect('s1');
+  assert.equal(run('autoReconnectState.get("s1").remaining'), 5);
+  assert.equal(run('autoReconnectState.get("s1").attempt'), 1);
+  assert.match($('reconnect-text').textContent, /5s/);
+
+  ctx.cancelAutoReconnect('s1');
+  assert.equal(run('autoReconnectState.has("s1")'), false);
+  assert.match($('reconnect-text').textContent, /已保留历史输出/);
+
+  run('sessions.get("s1")._reconnectAttempt = 3;');
+  ctx.scheduleAutoReconnect('s1');
+  assert.equal(run('autoReconnectState.has("s1")'), false);
+});

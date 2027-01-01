@@ -37,6 +37,8 @@ Termix 是适用于 Windows、macOS 和 Linux 的桌面 SSH 客户端。你可�
 | 快捷键 | 操作 |
 | --- | --- |
 | `Ctrl+Shift+N` | 新建主机 |
+| `Ctrl+Shift+P` / `Ctrl+K`（非终端） | 全局快速跳转命令面板 |
+| `Ctrl+Shift+R` | 命令历史搜索与 Snippet 补全浮层 |
 | `Ctrl+Shift+F` | 在终端中查找输出，在其他页面搜索主机 |
 | `Ctrl+1` 至 `Ctrl+5` | 依次打开主机、SFTP、密钥链、端口转发、命令片段 |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换到下一个或上一个会话 |

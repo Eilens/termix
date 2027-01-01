@@ -467,10 +467,15 @@ function makeSessionDom(name) {
   term.loadAddon(fit);
   fit.fit();
   // 右键复制/粘贴（对标 Termix / Xshell；走后端原生剪贴板，免 WebView2 权限弹窗）
+  inner.addEventListener('mouseup', () => {
+    if (!appSettings.autoCopySelect) return;
+    const sel = term.getSelection();
+    if (sel) writeClipboardText(sel);
+  });
   inner.addEventListener('contextmenu', async e => {
     e.preventDefault();
     const sel = term.getSelection();
-    if (sel) {
+    if (sel && !appSettings.autoCopySelect) {
       await writeClipboardText(sel);
       term.clearSelection();
       showToast('已复制选中文本', 'info');
@@ -1691,6 +1696,7 @@ function showSessionTabMenu(e, id) {
 function destroySessionDom(id) {
   const s = sessions.get(id);
   if (!s) return;
+  if (typeof cancelAutoReconnect === 'function') cancelAutoReconnect(id);
   try { s.unlistenData?.(); } catch (e) {}
   try { s.unlistenClosed?.(); } catch (e) {}
   s.highlights?.dispose();
@@ -2162,6 +2168,9 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
       sess.holder.querySelector('.pane-badge')?.classList.add('disconnected');
       sess.term.writeln('\r\n\x1b[33m[连接已断开 — 已保留历史输出，可点击下方「重新连接」]\x1b[0m');
       syncBroadcastUI();
+      if (typeof scheduleAutoReconnect === 'function' && appSettings.autoReconnect) {
+        scheduleAutoReconnect(id);
+      }
       syncReconnectBanner();
       refreshHosts();
     });
@@ -4657,6 +4666,8 @@ const appSettings = {
   cursorStyle: 'block',
   cursorBlink: true,
   scrollback: 5000,
+  autoCopySelect: false,
+  autoReconnect: false,
   autoCheckUpdate: true,
   ignoredVersion: '',
   shortcuts: { ...DEFAULT_SHORTCUTS },
@@ -4728,6 +4739,8 @@ async function loadSettings() {
     if (all.cursorStyle) appSettings.cursorStyle = all.cursorStyle;
     if (all.cursorBlink != null) appSettings.cursorBlink = all.cursorBlink !== 'false';
     if (all.scrollback) appSettings.scrollback = Math.max(500, Math.min(50000, parseInt(all.scrollback, 10) || 5000));
+    if (all.autoCopySelect != null) appSettings.autoCopySelect = all.autoCopySelect === 'true';
+    if (all.autoReconnect != null) appSettings.autoReconnect = all.autoReconnect === 'true';
     if (all.autoCheckUpdate != null) appSettings.autoCheckUpdate = all.autoCheckUpdate !== 'false';
     if (all.ignoredVersion != null) appSettings.ignoredVersion = all.ignoredVersion;
     if (all.highlightEnabled != null) highlightEnabled = all.highlightEnabled === 'true';
@@ -4816,6 +4829,8 @@ function renderSettingsView() {
   $('set-cursor-style').value = appSettings.cursorStyle;
   $('set-cursor-blink').checked = appSettings.cursorBlink;
   $('set-scrollback').value = appSettings.scrollback;
+  if ($('set-auto-copy')) $('set-auto-copy').checked = !!appSettings.autoCopySelect;
+  if ($('set-auto-reconnect')) $('set-auto-reconnect').checked = !!appSettings.autoReconnect;
 
   // Shortcuts table
   const tb = $('shortcuts-tbody');
@@ -6797,25 +6812,64 @@ $('batch-cmd-input')?.addEventListener('keydown', e => {
   }
 });
 
+const autoReconnectState = new Map(); // sid -> { timer, remaining, attempt }
+const MAX_AUTO_RECONNECT = 3;
+
+function cancelAutoReconnect(sid) {
+  const st = autoReconnectState.get(sid);
+  if (!st) return;
+  clearInterval(st.timer);
+  autoReconnectState.delete(sid);
+  if (sid === activeSessionId) syncReconnectBanner();
+}
+
+function scheduleAutoReconnect(sid) {
+  const s = sessions.get(sid);
+  if (!s || s.manualClose || !s.disconnected || s.meta?.kind === 'bastion') return;
+  if (autoReconnectState.has(sid)) return;
+  const attempt = (s._reconnectAttempt || 0) + 1;
+  if (attempt > MAX_AUTO_RECONNECT) return;
+  const delaySec = attempt * 5;
+  const entry = { timer: null, remaining: delaySec, attempt };
+  autoReconnectState.set(sid, entry);
+  entry.timer = setInterval(async () => {
+    entry.remaining -= 1;
+    if (entry.remaining <= 0) {
+      clearInterval(entry.timer);
+      autoReconnectState.delete(sid);
+      const cur = sessions.get(sid);
+      if (!cur || cur.manualClose || !cur.disconnected) return;
+      await reconnectSessionById(sid, attempt);
+      return;
+    }
+    if (sid === activeSessionId) syncReconnectBanner();
+  }, 1000);
+  if (sid === activeSessionId) syncReconnectBanner();
+}
+
 function syncReconnectBanner() {
   const bar = $('reconnect-banner');
   if (!bar) return;
   const cur = activeSessionId ? sessions.get(activeSessionId) : null;
   const show = !!(cur && cur.disconnected && $('term-view')?.classList.contains('active'));
   bar.hidden = !show;
+  const st = activeSessionId ? autoReconnectState.get(activeSessionId) : null;
+  const cancelAutoBtn = $('btn-reconnect-cancel-auto');
+  if (cancelAutoBtn) cancelAutoBtn.hidden = !st;
   if (show && $('reconnect-text')) {
-    $('reconnect-text').textContent = `「${cur.name}」连接已断开，已保留历史输出`;
+    $('reconnect-text').textContent = st
+      ? `「${cur.name}」连接已断开，将于 ${st.remaining}s 后自动重连（第 ${st.attempt}/${MAX_AUTO_RECONNECT} 次）`
+      : `「${cur.name}」连接已断开，已保留历史输出`;
   }
 }
 
-$('btn-reconnect-now')?.addEventListener('click', async () => {
-  if (!activeSessionId) return;
-  const oldId = activeSessionId;
+async function reconnectSessionById(oldId, nextAttempt = 0) {
   const cur = sessions.get(oldId);
-  if (!cur) return;
+  if (!cur) return null;
+  cancelAutoReconnect(oldId);
   if (cur.meta?.kind === 'bastion') {
     showToast('堡垒机一次性票据已消费，请重新从堡垒机拉起', 'info');
-    return;
+    return null;
   }
   const oldIdx = paneIds.indexOf(oldId);
   const inSplit = paneIds.length > 1 && oldIdx !== -1;
@@ -6831,7 +6885,6 @@ $('btn-reconnect-now')?.addEventListener('click', async () => {
       applySplitLayout();
     }
     await closeSession(oldId);
-    // 旧断线标签关闭后释放了原名称，若没有其他同名会话则直接沿用原显示名，避免残留 (1)
     const ns = sessions.get(newId);
     if (ns && oldName && ns.name !== oldName) {
       const conflict = [...sessions.entries()].some(([sid, sv]) => sid !== newId && sv.name === oldName);
@@ -6841,7 +6894,29 @@ $('btn-reconnect-now')?.addEventListener('click', async () => {
       }
     }
     if (inSplit) applySplitLayout();
+  } else if (nextAttempt > 0 && nextAttempt < MAX_AUTO_RECONNECT && sessions.has(oldId)) {
+    const s = sessions.get(oldId);
+    if (s) s._reconnectAttempt = nextAttempt;
+    scheduleAutoReconnect(oldId);
   }
+  return newId;
+}
+
+$('btn-reconnect-cancel-auto')?.addEventListener('click', () => {
+  if (activeSessionId) cancelAutoReconnect(activeSessionId);
+});
+
+$('btn-reconnect-now')?.addEventListener('click', async () => {
+  if (activeSessionId) await reconnectSessionById(activeSessionId, 0);
+});
+
+$('set-auto-copy')?.addEventListener('change', e => {
+  appSettings.autoCopySelect = e.target.checked;
+  saveSetting('autoCopySelect', String(appSettings.autoCopySelect));
+});
+$('set-auto-reconnect')?.addEventListener('change', e => {
+  appSettings.autoReconnect = e.target.checked;
+  saveSetting('autoReconnect', String(appSettings.autoReconnect));
 });
 
 $('btn-reconnect-close')?.addEventListener('click', () => {

@@ -37,6 +37,8 @@ The server monitor is off by default and requires the server to allow an extra S
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+Shift+N` | New host |
+| `Ctrl+Shift+P` / `Ctrl+K` (outside terminal) | Quick Switcher Command Palette |
+| `Ctrl+Shift+R` | Command history & Snippet completion popup |
 | `Ctrl+Shift+F` | Find in terminal output, or search hosts on other pages |
 | `Ctrl+1` to `Ctrl+5` | Switch to Hosts, SFTP, Keychain, Port Forwarding, Snippets |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next or previous session |
