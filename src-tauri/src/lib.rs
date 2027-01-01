@@ -48,6 +48,10 @@ struct ZmodemUploadStore(
     Arc<TokioMutex<HashMap<String, tokio::sync::oneshot::Sender<Option<(String, Vec<u8>)>>>>>,
 );
 
+/// 正在进行的 SFTP 传输取消标记。
+#[derive(Clone)]
+struct SftpCancelStore(Arc<TokioMutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>);
+
 fn log_event(db: &ssh::SharedDb, level: &str, target: &str, msg: &str) {
     let safe_msg = bastion::redact_log_text(msg);
     if let Ok(conn) = db.lock() {
@@ -724,27 +728,67 @@ async fn sftp_chmod(
 }
 
 #[tauri::command]
+async fn sftp_cancel_transfer(
+    transfer_id: String,
+    cancel_store: State<'_, SftpCancelStore>,
+) -> Result<(), String> {
+    if let Some(flag) = cancel_store.0.lock().await.get(&transfer_id) {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn sftp_download(
     host_id: i64,
     remote_path: String,
     filename: String,
+    transfer_id: Option<String>,
+    app: AppHandle,
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
+    cancel_store: State<'_, SftpCancelStore>,
 ) -> Result<serde_json::Value, String> {
     let default_dir = zmodem::downloads_dir();
     let dl_dir = tokio::task::spawn_blocking(move || pick_folder_dialog(&default_dir))
         .await
         .map_err(|e| format!("打开目录选择框失败: {e}"))?
         .ok_or_else(|| "已取消下载".to_string())?;
-    let (saved, bytes) = extras::sftp_download_file(
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(ref tid) = transfer_id {
+        cancel_store.0.lock().await.insert(tid.clone(), cancel_flag.clone());
+    }
+    let progress_cb: Option<extras::SftpProgressCb> = transfer_id.as_ref().map(|tid| {
+        let app_c = app.clone();
+        let tid_c = tid.clone();
+        let name_c = filename.clone();
+        Arc::new(move |done: u64, total: u64| {
+            let _ = app_c.emit("sftp-progress", serde_json::json!({
+                "id": tid_c, "dir": "down", "name": name_c, "done": done, "total": total, "state": "running"
+            }));
+        }) as extras::SftpProgressCb
+    });
+    let res = extras::sftp_download_file_with_progress(
         &db_state.0,
         &vault_state,
         host_id,
         &remote_path,
         &dl_dir,
         &filename,
+        Some(cancel_flag),
+        progress_cb,
     )
-    .await?;
+    .await;
+    if let Some(ref tid) = transfer_id {
+        cancel_store.0.lock().await.remove(tid);
+        let state = match &res {
+            Ok(_) => "done",
+            Err(e) if e.contains("取消") => "cancelled",
+            Err(_) => "error",
+        };
+        let _ = app.emit("sftp-progress", serde_json::json!({ "id": tid, "state": state }));
+    }
+    let (saved, bytes) = res?;
     Ok(serde_json::json!({ "path": saved, "bytes": bytes }))
 }
 
@@ -755,8 +799,11 @@ async fn sftp_upload(
     filename: String,
     data_b64: String,
     overwrite: bool,
+    transfer_id: Option<String>,
+    app: AppHandle,
     db_state: State<'_, DbState>,
     vault_state: State<'_, vault::VaultState>,
+    cancel_store: State<'_, SftpCancelStore>,
 ) -> Result<String, String> {
     if data_b64.len() > (64usize * 1024 * 1024).div_ceil(3) * 4 {
         return Err("单文件上传暂限制 64 MiB 以内".into());
@@ -764,7 +811,42 @@ async fn sftp_upload(
     let data = base64::engine::general_purpose::STANDARD
         .decode(data_b64.as_bytes())
         .map_err(|e| format!("base64 解码失败: {e}"))?;
-    extras::sftp_upload_file(&db_state.0, &vault_state, host_id, &remote_dir, &filename, &data, overwrite).await
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Some(ref tid) = transfer_id {
+        cancel_store.0.lock().await.insert(tid.clone(), cancel_flag.clone());
+    }
+    let progress_cb: Option<extras::SftpProgressCb> = transfer_id.as_ref().map(|tid| {
+        let app_c = app.clone();
+        let tid_c = tid.clone();
+        let name_c = filename.clone();
+        Arc::new(move |done: u64, total: u64| {
+            let _ = app_c.emit("sftp-progress", serde_json::json!({
+                "id": tid_c, "dir": "up", "name": name_c, "done": done, "total": total, "state": "running"
+            }));
+        }) as extras::SftpProgressCb
+    });
+    let res = extras::sftp_upload_file_with_progress(
+        &db_state.0,
+        &vault_state,
+        host_id,
+        &remote_dir,
+        &filename,
+        &data,
+        overwrite,
+        Some(cancel_flag),
+        progress_cb,
+    )
+    .await;
+    if let Some(ref tid) = transfer_id {
+        cancel_store.0.lock().await.remove(tid);
+        let state = match &res {
+            Ok(_) => "done",
+            Err(e) if e.contains("取消") => "cancelled",
+            Err(_) => "error",
+        };
+        let _ = app.emit("sftp-progress", serde_json::json!({ "id": tid, "state": state }));
+    }
+    res
 }
 
 // ---------- 实时服务器监控采样 ----------
@@ -2478,6 +2560,7 @@ pub fn run() {
         .manage(MonitorStore::default())
         .manage(PfStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(ZmodemUploadStore(Arc::new(TokioMutex::new(HashMap::new()))))
+        .manage(SftpCancelStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .invoke_handler(tauri::generate_handler![
             platform_info,
             ssh_config_preview,
@@ -2492,6 +2575,7 @@ pub fn run() {
             sftp_chmod,
             sftp_download,
             sftp_upload,
+            sftp_cancel_transfer,
             monitor_sample,
             ops_inspect,
             backup_export,

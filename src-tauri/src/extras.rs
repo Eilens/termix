@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub type SftpProgressCb = Arc<dyn Fn(u64, u64) + Send + Sync>;
 
 const MAX_JUMP_DEPTH: usize = 5;
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
@@ -610,7 +614,27 @@ pub async fn sftp_download_file(
     local_dir: &std::path::Path,
     filename: &str,
 ) -> Result<(String, u64), String> {
+    sftp_download_file_with_progress(db, vault_state, host_id, remote_path, local_dir, filename, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sftp_download_file_with_progress(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    remote_path: &str,
+    local_dir: &std::path::Path,
+    filename: &str,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<SftpProgressCb>,
+) -> Result<(String, u64), String> {
     let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
+    let expected_total = sftp
+        .symlink_metadata(remote_path)
+        .await
+        .ok()
+        .and_then(|m| m.size)
+        .unwrap_or(0);
     let mut remote = sftp
         .open_with_flags(remote_path, OpenFlags::READ)
         .await
@@ -623,6 +647,9 @@ pub async fn sftp_download_file(
     let mut total = 0u64;
     let res: Result<(), String> = async {
         loop {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err("已取消下载".into());
+            }
             let n = remote
                 .read(&mut buf)
                 .await
@@ -635,6 +662,9 @@ pub async fn sftp_download_file(
                 .await
                 .map_err(|e| format!("写入本地文件失败: {e}"))?;
             total += n as u64;
+            if let Some(ref cb) = progress {
+                cb(total, expected_total);
+            }
         }
         local
             .flush()
@@ -662,15 +692,34 @@ fn validate_operation_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 async fn finish_upload<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     data: &[u8],
 ) -> Result<(), String> {
+    finish_upload_with_progress(writer, data, None, None).await
+}
+
+async fn finish_upload_with_progress<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    data: &[u8],
+    cancel: Option<&AtomicBool>,
+    progress: Option<&SftpProgressCb>,
+) -> Result<(), String> {
+    let total = data.len() as u64;
+    let mut sent = 0u64;
     for chunk in data.chunks(64 * 1024) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("已取消上传".into());
+        }
         writer
             .write_all(chunk)
             .await
             .map_err(|e| format!("上传数据失败: {e}"))?;
+        sent += chunk.len() as u64;
+        if let Some(cb) = progress {
+            cb(sent, total);
+        }
     }
     // russh-sftp 的 write_all 只保证请求入队，shutdown 等待所有 WRITE 与 CLOSE 应答。
     writer
@@ -687,6 +736,21 @@ pub async fn sftp_upload_file(
     filename: &str,
     data: &[u8],
     overwrite: bool,
+) -> Result<String, String> {
+    sftp_upload_file_with_progress(db, vault_state, host_id, remote_dir, filename, data, overwrite, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sftp_upload_file_with_progress(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    remote_dir: &str,
+    filename: &str,
+    data: &[u8],
+    overwrite: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: Option<SftpProgressCb>,
 ) -> Result<String, String> {
     if data.len() > MAX_SFTP_UPLOAD_BYTES {
         return Err("单文件上传暂限制 64 MiB 以内".into());
@@ -730,7 +794,7 @@ pub async fn sftp_upload_file(
         .await
         .map_err(|e| format!("创建远程临时文件失败: {e}"))?;
     let result = async {
-        finish_upload(&mut remote, data).await?;
+        finish_upload_with_progress(&mut remote, data, cancel.as_deref(), progress.as_ref()).await?;
         if let Some(meta) = existing {
             let mut mode = russh_sftp::protocol::FileAttributes::empty();
             mode.permissions = meta.permissions.map(|v| v & 0o777);
@@ -1351,6 +1415,26 @@ mod tests {
         });
         assert!(read_socks5_connect_request(&mut server).await.is_err());
         t.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn upload_respects_cancel_flag_and_emits_progress() {
+        let data = vec![b'x'; 200 * 1024];
+        let cancel = AtomicBool::new(true);
+        let mut sink = Vec::new();
+        assert!(finish_upload_with_progress(&mut sink, &data, Some(&cancel), None).await.is_err());
+        assert!(sink.is_empty());
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let cb: SftpProgressCb = Arc::new(move |done, total| {
+            seen_c.lock().unwrap().push((done, total));
+        });
+        let mut ok_sink = Vec::new();
+        finish_upload_with_progress(&mut ok_sink, &data, None, Some(&cb)).await.unwrap();
+        let events = seen.lock().unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events.last().copied(), Some((data.len() as u64, data.len() as u64)));
     }
 
     #[test]

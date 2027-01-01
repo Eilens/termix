@@ -3404,6 +3404,77 @@ $('btn-search-connect').addEventListener('click', () => {
 $('search-input').addEventListener('keydown', e => { if (e.key === 'Enter') $('btn-search-connect').click(); });
 $('search-input').addEventListener('input', renderHostsView);
 
+/* ================= SFTP 实时传输队列（进度条 / 速度 / 取消） ================= */
+const sftpTransfers = new Map(); // id -> { id, dir, name, done, total, state, startMs }
+let sftpXferSeq = 0;
+
+function newSftpTransferId(dir, name, total = 0) {
+  const id = `xf-${Date.now()}-${++sftpXferSeq}`;
+  sftpTransfers.set(id, { id, dir, name, done: 0, total, state: 'running', startMs: Date.now() });
+  renderSftpTransferCard();
+  return id;
+}
+
+function updateSftpTransfer(id, patch) {
+  const item = sftpTransfers.get(id);
+  if (!item) return;
+  Object.assign(item, patch);
+  renderSftpTransferCard();
+}
+
+function renderSftpTransferCard() {
+  const card = $('sftp-xfer-card');
+  const list = $('xfer-list');
+  if (!card || !list) return;
+  if (!sftpTransfers.size) { card.hidden = true; return; }
+  card.hidden = false;
+  const activeCount = [...sftpTransfers.values()].filter(t => t.state === 'running').length;
+  if ($('xfer-title')) $('xfer-title').textContent = activeCount ? `SFTP 传输中 (${activeCount})` : 'SFTP 传输队列';
+  list.innerHTML = '';
+  [...sftpTransfers.values()].reverse().slice(0, 8).forEach(t => {
+    const pct = t.total > 0 ? Math.min(100, Math.round((t.done / t.total) * 100)) : (t.state === 'done' ? 100 : 0);
+    const elapsed = Math.max(0.2, (Date.now() - t.startMs) / 1000);
+    const rate = t.done > 0 ? `${fmtRate(t.done / elapsed)}` : '';
+    const stateLabel = t.state === 'running' ? `${pct}%` : t.state === 'done' ? '已完成' : t.state === 'cancelled' ? '已取消' : '失败';
+    const row = document.createElement('div');
+    row.className = 'xfer-row';
+    row.innerHTML =
+      `<div class="xfer-row-top">` +
+      `<span class="pill ${t.state === 'done' ? 'ok' : t.state === 'error' ? 'warn' : 'info'}">${t.dir === 'up' ? '↑' : '↓'}</span>` +
+      `<span class="xfer-name" title="${escapeHtml(t.name)}">${escapeHtml(t.name)}</span>` +
+      `<button type="button" class="icon-btn xfer-act" title="${t.state === 'running' ? '取消传输' : '移除'}">×</button>` +
+      `</div>` +
+      `<div class="xfer-track"><div class="xfer-fill${t.state === 'error' || t.state === 'cancelled' ? ' error' : ''}" style="width:${pct}%"></div></div>` +
+      `<div class="xfer-meta mono"><span>${formatBytes(t.done)}${t.total ? ' / ' + formatBytes(t.total) : ''}</span><span>${t.state === 'running' && rate ? rate + ' · ' : ''}${stateLabel}</span></div>`;
+    row.querySelector('.xfer-act')?.addEventListener('click', () => {
+      if (t.state === 'running') {
+        invoke('sftp_cancel_transfer', { transferId: t.id }).catch(() => {});
+        updateSftpTransfer(t.id, { state: 'cancelled' });
+      } else {
+        sftpTransfers.delete(t.id);
+        renderSftpTransferCard();
+      }
+    });
+    list.appendChild(row);
+  });
+}
+
+$('xfer-clear-btn')?.addEventListener('click', () => {
+  for (const [id, t] of [...sftpTransfers.entries()]) {
+    if (t.state !== 'running') sftpTransfers.delete(id);
+  }
+  renderSftpTransferCard();
+});
+
+listen('sftp-progress', ev => {
+  const p = ev.payload;
+  if (!p?.id) return;
+  const patch = { state: p.state || 'running' };
+  if (typeof p.done === 'number') patch.done = p.done;
+  if (typeof p.total === 'number' && p.total > 0) patch.total = p.total;
+  updateSftpTransfer(p.id, patch);
+});
+
 /* ================= SFTP 文件浏览 ================= */
 let sftpSelectedHostId = null;
 let sftpRevision = 0;
@@ -3511,11 +3582,16 @@ async function sftpLoadDir(dir) {
         });
         tr.querySelector('.act-edit')?.addEventListener('click', () => openRemoteEditor({ hostId, hostLabel, path: fullPath }));
         tr.querySelector('.act-dl')?.addEventListener('click', async () => {
+          const transferId = newSftpTransferId('down', en.name, en.size || 0);
           showToast(`正在下载 ${en.name} …`, 'info');
           try {
-            const dl = await invoke('sftp_download', { hostId, remotePath: fullPath, filename: en.name });
+            const dl = await invoke('sftp_download', { hostId, remotePath: fullPath, filename: en.name, transferId });
+            updateSftpTransfer(transferId, { state: 'done', done: dl.bytes, total: dl.bytes });
             showToast(`已下载：${dl.path} (${formatBytes(dl.bytes)})`, 'info');
-          } catch (err) { showToast(`下载失败: ${err}`); }
+          } catch (err) {
+            updateSftpTransfer(transferId, { state: String(err).includes('取消') ? 'cancelled' : 'error' });
+            showToast(`下载失败: ${err}`);
+          }
         });
       }
       tr.querySelector('.act-chmod')?.addEventListener('click', () => {
@@ -5545,11 +5621,16 @@ function renderTsSftpEntries() {
     row.querySelector('.act-dl')?.addEventListener('click', async e => {
       e.stopPropagation();
       if (!isCurrentTsDir(dir)) return showToast('目录已变化，请刷新后重试');
+      const transferId = newSftpTransferId('down', en.name, en.size || 0);
       showToast(`正在下载 ${en.name} …`, 'info');
       try {
-        const dl = await invoke('sftp_download', { hostId: dir.hostId, remotePath: fullPath, filename: en.name });
+        const dl = await invoke('sftp_download', { hostId: dir.hostId, remotePath: fullPath, filename: en.name, transferId });
+        updateSftpTransfer(transferId, { state: 'done', done: dl.bytes, total: dl.bytes });
         showToast(`已下载：${dl.path} (${formatBytes(dl.bytes)})`, 'info');
-      } catch (err) { showToast(`下载失败: ${err}`); }
+      } catch (err) {
+        updateSftpTransfer(transferId, { state: String(err).includes('取消') ? 'cancelled' : 'error' });
+        showToast(`下载失败: ${err}`);
+      }
     });
     row.querySelector('.act-rn')?.addEventListener('click', e => {
       e.stopPropagation();
@@ -5715,13 +5796,19 @@ async function tsSftpUploadBrowserFiles(fileList, dir = tsSftpDirectory) {
     })) continue;
     if (!isCurrentTsDir(dir)) return;
     showToast(`正在上传 ${file.name} (${formatBytes(file.size)}) …`, 'info');
+    const transferId = newSftpTransferId('up', file.name, file.size || 0);
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
-      if (!isCurrentTsDir(dir)) return;
-      await invoke('sftp_upload', { hostId, remoteDir, filename: file.name, dataB64: toBase64(buf), overwrite });
+      if (!isCurrentTsDir(dir)) {
+        updateSftpTransfer(transferId, { state: 'cancelled' });
+        return;
+      }
+      await invoke('sftp_upload', { hostId, remoteDir, filename: file.name, dataB64: toBase64(buf), overwrite, transferId });
+      updateSftpTransfer(transferId, { state: 'done', done: file.size || 0, total: file.size || 0 });
       names.add(file.name);
       showToast(`已上传：${file.name}`, 'info');
     } catch (err) {
+      updateSftpTransfer(transferId, { state: String(err).includes('取消') ? 'cancelled' : 'error' });
       showToast(`上传 ${file.name} 失败: ${err}`);
     }
   }
