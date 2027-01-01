@@ -3282,6 +3282,7 @@ async function sftpLoadDir(dir) {
         `<td class="mono">${en.mtime ? formatTime(en.mtime) : '-'}</td>` +
         `<td style="white-space:nowrap">` +
         (en.is_dir ? '' : '<button class="card-btn act-edit" style="margin-right:4px">编辑</button><button class="card-btn act-dl" style="margin-right:4px">下载</button>') +
+        '<button class="card-btn act-chmod" style="margin-right:4px">权限</button>' +
         '<button class="card-btn act-rn" style="margin-right:4px">重命名</button>' +
         '<button class="card-btn danger act-rm">删除</button>' +
         `</td>`;
@@ -3304,6 +3305,16 @@ async function sftpLoadDir(dir) {
           } catch (err) { showToast(`下载失败: ${err}`); }
         });
       }
+      tr.querySelector('.act-chmod')?.addEventListener('click', () => {
+        if (!current()) return;
+        openChmodModal({
+          hostId,
+          path: fullPath,
+          name: en.name,
+          perm: en.perm,
+          onDone: () => { if (current()) sftpLoadDir(resolved); },
+        });
+      });
       tr.querySelector('.act-rn')?.addEventListener('click', () => {
         openSubModal(
           `重命名 · ${en.name}`,
@@ -5293,6 +5304,7 @@ function showTsSftpCtxMenu(e, dir, en, fullPath, hostLabel) {
         { label: '在终端中 cd 到此目录', icon: '›_', action: () => { if (activeSessionId) { sendTerminalInput(activeSessionId, `cd ${shQuote(fullPath)}\n`); sessions.get(activeSessionId)?.term.focus(); } } },
         { sep: true },
         { label: '重命名', icon: 'Aa', action: () => openTsSftpRenameModal(dir, en, fullPath) },
+        { label: '修改权限 (chmod)', icon: '🔒', action: () => openChmodModal({ hostId: dir.hostId, path: fullPath, name: en.name, perm: en.perm, onDone: () => { if (isCurrentTsDir(dir)) tsSftpLoadDir(dir.path); } }) },
         { label: '删除目录', danger: true, icon: '×', action: () => removeTsSftpEntry(dir, en, fullPath, hostLabel) },
       ]
     : [
@@ -5307,6 +5319,7 @@ function showTsSftpCtxMenu(e, dir, en, fullPath, hostLabel) {
         } },
         { sep: true },
         { label: '重命名', icon: 'Aa', action: () => openTsSftpRenameModal(dir, en, fullPath) },
+        { label: '修改权限 (chmod)', icon: '🔒', action: () => openChmodModal({ hostId: dir.hostId, path: fullPath, name: en.name, perm: en.perm, onDone: () => { if (isCurrentTsDir(dir)) tsSftpLoadDir(dir.path); } }) },
         { label: '删除文件', danger: true, icon: '×', action: () => removeTsSftpEntry(dir, en, fullPath, hostLabel) },
       ];
   menu.innerHTML = '';
@@ -5480,7 +5493,85 @@ tsSftpListEl?.addEventListener('drop', async e => {
   await tsSftpUploadBrowserFiles(e.dataTransfer?.files);
 });
 
-/* ---- 远程文本文件编辑器（支持 Ctrl+S 原子保存、Tab 缩进、未保存提示） ---- */
+function permStrToOctal(perm) {
+  const s = String(perm || '');
+  if (s.length < 10) return '644';
+  const triad = off => (s[off] === 'r' ? 4 : 0) + (s[off + 1] === 'w' ? 2 : 0) + (s[off + 2] === 'x' || s[off + 2] === 's' || s[off + 2] === 't' ? 1 : 0);
+  return `${triad(1)}${triad(4)}${triad(7)}`;
+}
+
+function openChmodModal({ hostId, path, name, perm, onDone }) {
+  const initial = permStrToOctal(perm);
+  const roles = [['所有者', 0], ['用户组', 1], ['其他人', 2]];
+  const bits = [['读 (r)', 4], ['写 (w)', 2], ['执行 (x)', 1]];
+  const gridHtml =
+    '<div class="chmod-grid">' +
+    '<div></div>' + bits.map(([lbl]) => `<div class="chmod-hdr">${lbl}</div>`).join('') +
+    roles.map(([rl, ri]) =>
+      `<div class="chmod-lbl">${rl}</div>` +
+      bits.map(([, b]) => `<div class="chmod-cell"><input type="checkbox" class="chmod-bit" data-role="${ri}" data-bit="${b}"></div>`).join('')
+    ).join('') +
+    '</div>';
+  openSubModal(
+    `修改权限 · ${name}`,
+    `<div style="font-size:11.5px;color:var(--text-muted);margin-bottom:4px" class="mono">${escapeHtml(path)}</div>` +
+    gridHtml +
+    `<label>八进制权限（000 ~ 777）<input id="chmod-octal-input" class="mono" type="text" maxlength="4" value="${initial}"></label>` +
+    `<div class="chmod-presets">` +
+    ['644', '755', '600', '700'].map(p => `<button type="button" class="ws-btn chmod-preset" data-mode="${p}">${p}</button>`).join('') +
+    `</div>`,
+    '应用权限',
+    async () => {
+      const mode = ($('chmod-octal-input')?.value || '').trim();
+      if (!/^[0-7]{3,4}$/.test(mode) || parseInt(mode, 8) > 0o777) {
+        showToast('请输入 000 ~ 777 的八进制权限（如 644、755）');
+        return;
+      }
+      try {
+        const nextPerm = await invoke('sftp_chmod', { hostId, path, mode });
+        closeSubModal();
+        showToast(`已修改 ${name} 权限为 ${nextPerm} (${mode})`, 'info');
+        if (onDone) onDone(nextPerm);
+      } catch (err) {
+        showToast(`修改权限失败: ${err}`);
+      }
+    }
+  );
+  setTimeout(() => {
+    const inp = $('chmod-octal-input');
+    const syncBoxes = modeStr => {
+      const padded = String(modeStr || '').padStart(3, '0').slice(-3);
+      document.querySelectorAll('.chmod-bit').forEach(chk => {
+        const r = parseInt(chk.dataset.role, 10);
+        const b = parseInt(chk.dataset.bit, 10);
+        const d = parseInt(padded[r], 10);
+        chk.checked = Number.isFinite(d) && (d & b) !== 0;
+      });
+    };
+    const syncOctal = () => {
+      const digits = [0, 0, 0];
+      document.querySelectorAll('.chmod-bit').forEach(chk => {
+        if (chk.checked) digits[parseInt(chk.dataset.role, 10)] += parseInt(chk.dataset.bit, 10);
+      });
+      if (inp) inp.value = digits.join('');
+    };
+    syncBoxes(initial);
+    document.querySelectorAll('.chmod-bit').forEach(chk => chk.addEventListener('change', syncOctal));
+    inp?.addEventListener('input', () => {
+      if (/^[0-7]{3,4}$/.test(inp.value.trim())) syncBoxes(inp.value.trim());
+    });
+    document.querySelectorAll('.chmod-preset').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if (inp) inp.value = btn.dataset.mode;
+        syncBoxes(btn.dataset.mode);
+      });
+    });
+    inp?.focus();
+    inp?.select?.();
+  }, 30);
+}
+
+/* ---- 远程文本文件编辑器（支持 Ctrl+S 原子保存、Ctrl+F 查找、LF/CRLF 切换、Tab 缩进、未保存提示） ---- */
 const editorState = {
   open: false,
   hostId: null,
@@ -5561,6 +5652,8 @@ async function openRemoteEditor({ hostId, hostLabel = '', path, isNew = false })
   if ($('editor-meta-pill')) $('editor-meta-pill').textContent = isNew ? '新建文件' : '加载中…';
   if ($('editor-path-bar')) $('editor-path-bar').textContent = path;
   if ($('editor-status-text')) $('editor-status-text').textContent = isNew ? '新建文件（Ctrl+S 保存到服务器）' : '正在通过 SFTP 读取文件…';
+  if ($('editor-eol-btn')) $('editor-eol-btn').textContent = 'LF';
+  closeEditorFindBar();
   setEditorError('');
   ta.value = '';
   ta.disabled = !isNew;
@@ -5580,6 +5673,7 @@ async function openRemoteEditor({ hostId, hostLabel = '', path, isNew = false })
     editorState.originalContent = res.content || '';
     editorState.dirty = false;
     editorState.isCrlf = !!res.is_crlf;
+    if ($('editor-eol-btn')) $('editor-eol-btn').textContent = editorState.isCrlf ? 'CRLF' : 'LF';
     ta.value = editorState.originalContent;
     ta.disabled = false;
     if ($('editor-meta-pill')) {
@@ -5684,11 +5778,89 @@ $('editor-textarea')?.addEventListener('input', () => {
 });
 $('editor-textarea')?.addEventListener('click', updateEditorCursorInfo);
 $('editor-textarea')?.addEventListener('keyup', updateEditorCursorInfo);
+let editorFindMatches = [];
+let editorFindIdx = -1;
+let editorFindCase = false;
+
+function findTextOffsets(haystack, needle, caseSensitive) {
+  if (!haystack || !needle) return [];
+  const hay = caseSensitive ? haystack : haystack.toLowerCase();
+  const q = caseSensitive ? needle : needle.toLowerCase();
+  const hits = [];
+  let pos = 0;
+  while (pos <= hay.length - q.length) {
+    const idx = hay.indexOf(q, pos);
+    if (idx === -1) break;
+    hits.push({ start: idx, end: idx + needle.length });
+    pos = idx + Math.max(1, q.length);
+    if (hits.length >= 2000) break;
+  }
+  return hits;
+}
+
+function openEditorFindBar() {
+  const bar = $('editor-find-bar');
+  const inp = $('editor-find-input');
+  if (!bar) return;
+  bar.hidden = false;
+  if (inp) {
+    inp.focus();
+    inp.select();
+    runEditorFind(0);
+  }
+}
+
+function closeEditorFindBar() {
+  const bar = $('editor-find-bar');
+  if (bar) bar.hidden = true;
+  editorFindMatches = [];
+  editorFindIdx = -1;
+  if ($('editor-find-count')) $('editor-find-count').textContent = '0/0';
+}
+
+function jumpEditorFind(delta) {
+  const ta = $('editor-textarea');
+  const cnt = $('editor-find-count');
+  if (!ta || !editorFindMatches.length) {
+    if (cnt) cnt.textContent = '0/0';
+    return;
+  }
+  editorFindIdx = (editorFindIdx + delta + editorFindMatches.length) % editorFindMatches.length;
+  const m = editorFindMatches[editorFindIdx];
+  ta.focus();
+  ta.setSelectionRange?.(m.start, m.end);
+  if (cnt) cnt.textContent = `${editorFindIdx + 1}/${editorFindMatches.length}`;
+  updateEditorCursorInfo();
+}
+
+function runEditorFind(delta = 0) {
+  const ta = $('editor-textarea');
+  const q = $('editor-find-input')?.value || '';
+  if (!ta || !q) {
+    editorFindMatches = [];
+    editorFindIdx = -1;
+    if ($('editor-find-count')) $('editor-find-count').textContent = '0/0';
+    return;
+  }
+  editorFindMatches = findTextOffsets(ta.value || '', q, editorFindCase);
+  if (!editorFindMatches.length) {
+    editorFindIdx = -1;
+    if ($('editor-find-count')) $('editor-find-count').textContent = '0/0';
+    return;
+  }
+  editorFindIdx = delta === 0 ? -1 : editorFindIdx;
+  jumpEditorFind(delta === 0 ? 1 : delta);
+}
+
 $('editor-textarea')?.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || '').toLowerCase() === 's') {
     e.preventDefault();
     e.stopPropagation();
     saveRemoteEditor();
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || '').toLowerCase() === 'f') {
+    e.preventDefault();
+    e.stopPropagation();
+    openEditorFindBar();
   } else if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey) {
     e.preventDefault();
     const ta = e.currentTarget;
@@ -5700,6 +5872,31 @@ $('editor-textarea')?.addEventListener('keydown', e => {
     updateEditorDirtyUI();
     updateEditorCursorInfo();
   }
+});
+$('editor-find-btn')?.addEventListener('click', openEditorFindBar);
+$('editor-find-close')?.addEventListener('click', () => { closeEditorFindBar(); $('editor-textarea')?.focus(); });
+$('editor-find-prev')?.addEventListener('click', () => jumpEditorFind(-1));
+$('editor-find-next')?.addEventListener('click', () => jumpEditorFind(1));
+$('editor-find-case')?.addEventListener('click', () => {
+  editorFindCase = !editorFindCase;
+  $('editor-find-case')?.classList.toggle('active', editorFindCase);
+  runEditorFind(0);
+});
+$('editor-find-input')?.addEventListener('input', () => runEditorFind(0));
+$('editor-find-input')?.addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); jumpEditorFind(e.shiftKey ? -1 : 1); }
+  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeEditorFindBar(); $('editor-textarea')?.focus(); }
+});
+$('editor-eol-btn')?.addEventListener('click', () => {
+  const ta = $('editor-textarea');
+  if (!ta || ta.disabled) return;
+  editorState.isCrlf = !editorState.isCrlf;
+  const lf = ta.value.replace(/\r\n/g, '\n');
+  ta.value = editorState.isCrlf ? lf.replace(/\n/g, '\r\n') : lf;
+  if ($('editor-eol-btn')) $('editor-eol-btn').textContent = editorState.isCrlf ? 'CRLF' : 'LF';
+  editorState.dirty = editorState.isNew ? true : ta.value !== editorState.originalContent;
+  updateEditorDirtyUI();
+  updateEditorCursorInfo();
 });
 $('editor-save-btn')?.addEventListener('click', () => saveRemoteEditor());
 $('editor-close-btn')?.addEventListener('click', () => closeRemoteEditor());

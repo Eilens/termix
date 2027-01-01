@@ -766,3 +766,20 @@ test('ops panel ignores stale responses and handles missing docker/systemd clean
   await p3;
   assert.equal($('ops-output').textContent, '未检测到 systemctl / systemd。');
 });
+
+test('permStrToOctal parses unix modes and findTextOffsets finds matches accurately', () => {
+  const { ctx } = fixture();
+  assert.equal(ctx.permStrToOctal('-rw-r--r--'), '644');
+  assert.equal(ctx.permStrToOctal('drwxr-xr-x'), '755');
+  assert.equal(ctx.permStrToOctal('-rw-------'), '600');
+  assert.equal(ctx.permStrToOctal(''), '644');
+
+  const ci = ctx.findTextOffsets('Nginx nginx NGINX', 'nginx', false);
+  assert.deepEqual(JSON.parse(JSON.stringify(ci)), [
+    { start: 0, end: 5 },
+    { start: 6, end: 11 },
+    { start: 12, end: 17 },
+  ]);
+  const cs = ctx.findTextOffsets('Nginx nginx NGINX', 'nginx', true);
+  assert.deepEqual(JSON.parse(JSON.stringify(cs)), [{ start: 6, end: 11 }]);
+});

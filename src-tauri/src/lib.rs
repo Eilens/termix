@@ -713,6 +713,17 @@ async fn sftp_remove(
 }
 
 #[tauri::command]
+async fn sftp_chmod(
+    host_id: i64,
+    path: String,
+    mode: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<String, String> {
+    extras::sftp_chmod(&db_state.0, &vault_state, host_id, &path, &mode).await
+}
+
+#[tauri::command]
 async fn sftp_download(
     host_id: i64,
     remote_path: String,
@@ -2374,6 +2385,7 @@ pub fn run() {
             sftp_mkdir,
             sftp_rename,
             sftp_remove,
+            sftp_chmod,
             sftp_download,
             sftp_upload,
             monitor_sample,

@@ -845,6 +845,8 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
         <span id="editor-meta-pill" class="pill mono"></span>
       </div>
       <div class="editor-head-actions">
+        <button id="editor-find-btn" class="ws-btn" type="button" data-i18n="editor.find" title="查找 (Ctrl+F)">查找</button>
+        <button id="editor-eol-btn" class="ws-btn mono" type="button" title="切换换行符 LF / CRLF">LF</button>
         <button id="editor-wrap-btn" class="ws-btn active" type="button" data-i18n="editor.wrap" title="切换自动换行">换行</button>
         <button id="editor-reload-btn" class="ws-btn" type="button" data-i18n="editor.reload" title="从服务器重新加载">↻ 重载</button>
         <button id="editor-save-btn" class="btn-primary-sm" type="button" data-i18n="editor.save" title="保存 (Ctrl+S)">保存</button>
@@ -852,6 +854,14 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
       </div>
     </div>
     <div id="editor-path-bar" class="editor-path-bar mono"></div>
+    <div id="editor-find-bar" class="editor-find-bar" hidden>
+      <input id="editor-find-input" type="text" class="ts-search-input mono" placeholder="在文件中查找…">
+      <button id="editor-find-case" class="tf-btn" type="button" title="区分大小写">Aa</button>
+      <span id="editor-find-count" class="tf-count mono">0/0</span>
+      <button id="editor-find-prev" class="tf-btn" type="button" title="上一个 (Shift+Enter)">↑</button>
+      <button id="editor-find-next" class="tf-btn" type="button" title="下一个 (Enter)">↓</button>
+      <button id="editor-find-close" class="tf-btn" type="button" title="关闭查找 (Esc)">×</button>
+    </div>
     <div id="editor-error-bar" class="editor-error-bar" hidden></div>
     <textarea id="editor-textarea" class="editor-textarea mono" spellcheck="false" placeholder="加载中…"></textarea>
     <div class="editor-foot">

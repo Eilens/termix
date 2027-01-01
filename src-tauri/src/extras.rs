@@ -618,6 +618,48 @@ pub async fn sftp_remove(
     res
 }
 
+pub fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 4 || !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return Err("权限必须为 3~4 位八进制数字（如 644、755、0600）".into());
+    }
+    let val = u32::from_str_radix(s, 8).map_err(|_| "无效的八进制权限".to_string())?;
+    if val > 0o777 {
+        return Err("目前仅支持标准权限位 000 ~ 777".into());
+    }
+    Ok(val)
+}
+
+pub async fn sftp_chmod(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    remote_path: &str,
+    mode: &str,
+) -> Result<String, String> {
+    validate_operation_path(remote_path)?;
+    let bits = parse_octal_mode(mode)?;
+    let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
+    let meta = sftp
+        .symlink_metadata(remote_path)
+        .await
+        .map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if meta.is_symlink() {
+        return Err("拒绝直接修改符号链接权限".into());
+    }
+    let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+    attrs.permissions = Some(bits);
+    let res = sftp
+        .set_metadata(remote_path, attrs)
+        .await
+        .map_err(|e| format!("修改权限失败: {e}"));
+    drop(sftp);
+    drop(handle);
+    drop(keepers);
+    res?;
+    Ok(format_unix_mode(bits, meta.is_dir()))
+}
+
 // ---------- 实时服务器监控（Linux /proc 采样） ----------
 
 #[derive(Debug, Clone, Serialize)]
@@ -1058,6 +1100,17 @@ mod tests {
         let invalid = serde_json::to_string(&bundle).unwrap();
         assert!(import_backup_json(&mut source, &vault, &invalid).is_err());
         assert_eq!(db::list_hosts(&source).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn validates_octal_chmod_modes() {
+        assert_eq!(parse_octal_mode("644").unwrap(), 0o644);
+        assert_eq!(parse_octal_mode("0755").unwrap(), 0o755);
+        assert_eq!(parse_octal_mode("600").unwrap(), 0o600);
+        assert!(parse_octal_mode("").is_err());
+        assert!(parse_octal_mode("888").is_err());
+        assert!(parse_octal_mode("4755").is_err());
+        assert!(parse_octal_mode("rwxr").is_err());
     }
 
     #[test]
