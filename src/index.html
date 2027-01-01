@@ -268,6 +268,29 @@
                 </div>
               </div>
             </div>
+            <!-- 批量执行面板（Compose Pane，显式勾选目标，不盲发） -->
+            <div id="batch-exec-bar" hidden>
+              <div class="batch-head">
+                <div class="batch-targets-wrap">
+                  <span class="batch-label" data-i18n="batch.targets">目标</span>
+                  <div id="batch-targets" class="batch-targets"></div>
+                </div>
+                <div class="batch-quick-btns">
+                  <span id="batch-count-pill" class="pill info">0 台</span>
+                  <button id="batch-sel-all" class="ws-btn" type="button" data-i18n="batch.sel_all">全选</button>
+                  <button id="batch-sel-ws" class="ws-btn" type="button" data-i18n="batch.sel_ws">当前工作区</button>
+                  <button id="batch-sel-none" class="ws-btn" type="button" data-i18n="batch.sel_none">清空</button>
+                  <button id="batch-close-btn" class="ts-close-btn" type="button" title="关闭">×</button>
+                </div>
+              </div>
+              <div class="batch-compose">
+                <textarea id="batch-cmd-input" class="batch-input mono" rows="2" data-i18n-placeholder="batch.ph" placeholder="输入要批量发送的单行或多行命令（Ctrl+Enter 发送并执行）…"></textarea>
+                <div class="batch-actions">
+                  <button id="batch-send-raw" class="ws-btn" type="button" data-i18n="batch.send_only" title="仅填入不回车">仅发送</button>
+                  <button id="batch-send-exec" class="btn-primary-sm" type="button" data-i18n="batch.send_exec" title="发送并回车执行 (Ctrl+Enter)">发送并执行</button>
+                </div>
+              </div>
+            </div>
             <!-- Xshell 风格快速命令栏（Quick Command Set，与 Snippets 数据互通） -->
             <div id="quick-cmd-bar" hidden>
               <select id="qc-group-select" class="qc-select" title="切换命令集分组"></select>
@@ -281,6 +304,8 @@
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
                 <button id="btn-term-sftp" class="status-btn" type="button" data-i18n="term.files" title="开关终端侧边 SFTP 文件管理器（随当前 SSH 主机自动切换）">文件</button>
+                <button id="btn-term-history" class="status-btn" type="button" data-i18n="term.history" title="命令历史搜索与补全 (Ctrl+Shift+R)">历史</button>
+                <button id="btn-term-batch" class="status-btn" type="button" data-i18n="term.batch" title="打开多主机批量执行面板">批量</button>
                 <button id="btn-term-monitor" class="status-btn" type="button" title="开关实时服务器监控条（CPU/内存/磁盘/网速）">监控</button>
                 <button id="btn-term-highlight" class="status-btn" type="button" title="开关关键词高亮（ERROR/WARN/OK/IP）">高亮</button>
                 <button id="btn-term-broadcast" class="status-btn" type="button" title="广播输入：同步发送到所有终端（分屏时同步到可见窗格）">广播</button>
@@ -291,6 +316,18 @@
                 <button id="btn-term-theme" class="status-btn status-icon-btn" data-i18n-title="ts.toggle_tip" title="主题与字体">
                   <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor"/></svg>
                 </button>
+              </div>
+            </div>
+            <!-- 命令历史搜索 / 快捷补全浮层（Ctrl+Shift+R，不占用远端 Shell Ctrl+R） -->
+            <div id="cmd-history-popup" hidden>
+              <div class="ch-head">
+                <input id="ch-search" type="text" class="ch-search mono" data-i18n-placeholder="ch.search_ph" placeholder="搜索历史命令或 Snippets（↑↓ 选择，Enter 插入，Shift+Enter 执行）…">
+                <button id="ch-close-btn" class="icon-btn" type="button" title="关闭 (Esc)">×</button>
+              </div>
+              <div id="ch-list" class="ch-list"></div>
+              <div class="ch-foot">
+                <span id="ch-meta">0 条记录</span>
+                <span class="mono">Enter 插入 · Shift+Enter 执行 · Esc 关闭</span>
               </div>
             </div>
             <div id="snippet-drawer" hidden>
@@ -410,6 +447,7 @@
                 <div class="ts-sftp-host-row">
                   <span id="ts-sftp-host" class="ts-sftp-host">未连接主机</span>
                   <div class="ts-sftp-mini-actions">
+                    <button id="ts-sftp-follow" class="ts-mini-btn ts-follow-btn active" type="button" title="自动跟随终端目录 (OSC 7)">⇅</button>
                     <button id="ts-sftp-home" class="ts-mini-btn" type="button" title="主目录 ~">~</button>
                     <button id="ts-sftp-up" class="ts-mini-btn" type="button" title="上级目录">↑</button>
                     <button id="ts-sftp-refresh" class="ts-mini-btn" type="button" title="刷新目录">↻</button>

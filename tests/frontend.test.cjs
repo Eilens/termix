@@ -676,3 +676,61 @@ test('multi-line paste requires confirmation while single-line pastes directly',
   assert.equal(run('globalThis.__confirms'), 2);
   assert.equal(pending.length, 2);
 });
+
+test('parseOsc7Path decodes valid file URIs and rejects invalid payloads', () => {
+  const { ctx } = fixture();
+  assert.equal(ctx.parseOsc7Path('file://web01/etc/nginx/'), '/etc/nginx');
+  assert.equal(ctx.parseOsc7Path('file:///'), '/');
+  assert.equal(ctx.parseOsc7Path('file://host/opt/my%20app'), '/opt/my app');
+  assert.equal(ctx.parseOsc7Path('http://example.com/etc'), null);
+  assert.equal(ctx.parseOsc7Path('file://host/bad%ZZ'), null);
+  assert.equal(ctx.parseOsc7Path('file://host/bad\npath'), null);
+});
+
+test('command history filters secrets, deduplicates, sorts favorites, and merges snippets', () => {
+  const { ctx, run } = fixture();
+  assert.equal(ctx.recordExecutedCommand(' leading-space-cmd', 'Web'), false);
+  assert.equal(ctx.recordExecutedCommand('export API_KEY=supersecret', 'Web'), false);
+  assert.equal(ctx.recordExecutedCommand('mysql -u root -pSecret123', 'Web'), false);
+  assert.equal(ctx.recordExecutedCommand('mysecretpw', 'Web', 'Password: '), false);
+  assert.equal(ctx.recordExecutedCommand('docker ps -a', 'Web'), true);
+  assert.equal(ctx.recordExecutedCommand('systemctl status nginx', 'Web'), true);
+  assert.equal(ctx.recordExecutedCommand('docker ps -a', 'DB'), true);
+  assert.equal(run('cmdHistory.length'), 2);
+  assert.equal(run('cmdHistory[0].cmd'), 'docker ps -a');
+  assert.equal(run('cmdHistory[0].count'), 2);
+
+  run(`
+    cmdHistory[1].fav = true;
+    cmdHistory.sort((a, b) => (Number(!!b.fav) - Number(!!a.fav)) || ((b.ts || 0) - (a.ts || 0)));
+    chSnippetsCache = [{ label: 'Reload Nginx', group_name: 'Ops', command: 'nginx -s reload' }];
+  `);
+  const items = [...run('buildCmdHistoryItems("nginx")')];
+  assert.equal(items.length, 2);
+  assert.equal(items[0].cmd, 'systemctl status nginx');
+  assert.equal(items[0].fav, true);
+  assert.equal(items[1].kind, 'snippet');
+});
+
+test('batch execute sends strictly to checked live hosts and confirms multi-line scripts', async () => {
+  const { $, ctx, pending, run } = fixture();
+  run(`
+    sessions.set('a', { name: 'Web1' });
+    sessions.set('b', { name: 'Web2' });
+    sessions.set('c', { name: 'DB' });
+    sessions.set('d', { name: 'Off', disconnected: true });
+    batchSelectedIds.add('a');
+    batchSelectedIds.add('c');
+    batchSelectedIds.add('d');
+  `);
+  $('batch-cmd-input').value = 'uptime';
+  assert.equal(await ctx.executeBatchCommand(true), 2);
+  assert.deepEqual(pending.filter(p => p.cmd === 'ssh_write').map(p => p.args.id), ['a', 'c']);
+
+  // Multi-line confirmation blocks when cancelled
+  $('batch-cmd-input').value = 'cd /app\nnpm start';
+  run('showConfirm = async () => false;');
+  assert.equal(await ctx.executeBatchCommand(true), 0);
+  run('showConfirm = async () => true;');
+  assert.equal(await ctx.executeBatchCommand(true), 2);
+});

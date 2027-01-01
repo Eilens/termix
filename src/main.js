@@ -1365,6 +1365,7 @@ function applySplitLayout() {
   syncWorkspaceTab();
   syncMonitorUI();
   syncBroadcastUI();
+  if (typeof renderBatchBar === 'function' && batchOpen) renderBatchBar();
   if (typeof syncTermSidebarSftp === 'function' && tsOpen && tsActiveTab === 'sftp') {
     syncTermSidebarSftp();
   }
@@ -1493,6 +1494,7 @@ async function closeSession(id) {
   syncBroadcastUI();
   syncReconnectBanner();
   syncMonitorUI();
+  if (typeof renderBatchBar === 'function' && batchOpen) renderBatchBar();
   refreshHosts();
   if (sessions.size === 0) {
     activeSessionId = null;
@@ -2107,8 +2109,24 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
     }
 
     sess.term.onData(d => {
+      if (typeof trackTerminalCommandInput === 'function') trackTerminalCommandInput(id, d);
       sendTerminalInput(id, d);
     });
+    if (sess.term.parser?.registerOscHandler) {
+      sess.term.parser.registerOscHandler(7, data => {
+        const nextCwd = parseOsc7Path(data);
+        if (nextCwd) {
+          sess.cwd = nextCwd;
+          if (tsOpen && tsActiveTab === 'sftp' && sftpFollowCwd && id === activeSessionId) {
+            const active = getActiveSftpHost();
+            if (active && tsSftpDirectory?.hostId === active.id && tsSftpDirectory?.path !== nextCwd) {
+              tsSftpLoadDir(nextCwd, active);
+            }
+          }
+        }
+        return false;
+      });
+    }
     sess.term.onResize(({ cols, rows }) => {
       if (!sess.disconnected) invoke('ssh_resize', { id, cols, rows });
     });
@@ -3025,6 +3043,7 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     hideHostCtxMenu();
     if ($('editor-modal-overlay') && !$('editor-modal-overlay').hidden) { closeRemoteEditor(); return; }
+    if ($('cmd-history-popup') && !$('cmd-history-popup').hidden) { closeCmdHistoryPopup(); return; }
     if (!$('sub-modal-overlay').hidden) closeSubModal();
     else if (!$('modal-overlay').hidden) hideModal();
   }
@@ -4571,6 +4590,13 @@ async function loadSettings() {
     if (all.qcVisible != null) qcVisible = all.qcVisible !== 'false';
     if (all.tsOpen != null) tsOpen = all.tsOpen === 'true';
     if (all.tsActiveTab) tsActiveTab = all.tsActiveTab;
+    if (all.sftpFollowCwd != null) sftpFollowCwd = all.sftpFollowCwd !== 'false';
+    if (all.cmdHistory) {
+      try {
+        const parsed = JSON.parse(all.cmdHistory);
+        if (Array.isArray(parsed)) cmdHistory = parsed.slice(0, 500);
+      } catch (e) {}
+    }
     if (all.workspaceTemplates) {
       try {
         const parsed = JSON.parse(all.workspaceTemplates);
@@ -4783,6 +4809,10 @@ document.addEventListener('keydown', async e => {
   const match = id => sc[id] && sc[id].toLowerCase() === combo.toLowerCase();
 
   if (match('newHost')) { e.preventDefault(); openModalForNew(); }
+  else if (e.ctrlKey && e.shiftKey && !e.altKey && lk === 'r' && inTerm && activeSessionId && sessions.has(activeSessionId)) {
+    e.preventDefault();
+    openCmdHistoryPopup();
+  }
   else if (e.ctrlKey && e.shiftKey && !e.altKey && lk === 't' && !e.target?.closest?.('input, textarea, select')) {
     e.preventDefault();
     reopenLastClosedSession();
@@ -4996,12 +5026,34 @@ document.querySelectorAll('.ts-tab-btn').forEach(btn => {
 });
 
 /* ================= 终端侧边 SFTP 文件管理器 & 远程文件在线编辑器 ================= */
+let sftpFollowCwd = true;
 let tsSftpRevision = 0;
 let tsSftpDirectory = null;
 let tsSftpEntries = [];
 let tsSftpSelectedName = null;
 let tsSftpLastHostId = null;
 const tsSftpHostPaths = new Map(); // hostId -> last dir path
+
+function parseOsc7Path(data) {
+  const raw = String(data || '').trim();
+  if (!raw || raw.includes('\0')) return null;
+  let pathPart = null;
+  if (raw.toLowerCase().startsWith('file://')) {
+    const rest = raw.slice(7);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx === -1) return null;
+    pathPart = rest.slice(slashIdx);
+  } else {
+    return null;
+  }
+  try {
+    const decoded = decodeURIComponent(pathPart);
+    if (!decoded.startsWith('/') || /[\0-\x1f\x7f]/.test(decoded)) return null;
+    return decoded.length > 1 ? decoded.replace(/\/+$/, '') : '/';
+  } catch (e) {
+    return null;
+  }
+}
 
 function getActiveSftpHost() {
   const sess = activeSessionId ? sessions.get(activeSessionId) : null;
@@ -5053,15 +5105,21 @@ function syncTermSidebarSftp(forceReload = false) {
   }
 
   setTsSftpControlsDisabled(false);
+  $('ts-sftp-follow')?.classList.toggle('active', sftpFollowCwd);
   if (hostEl) {
     hostEl.textContent = active.label;
     hostEl.title = `${active.host.username || 'root'}@${active.host.hostname}:${active.host.port || 22}`;
   }
   if (!forceReload && tsSftpLastHostId === active.id && tsSftpDirectory?.hostId === active.id) {
+    const curCwd = sessions.get(activeSessionId)?.cwd;
+    if (sftpFollowCwd && curCwd && tsSftpDirectory.path !== curCwd) {
+      tsSftpLoadDir(curCwd, active);
+    }
     return;
   }
   tsSftpLastHostId = active.id;
-  const target = tsSftpHostPaths.get(active.id) || '~';
+  const curCwd = sftpFollowCwd ? sessions.get(activeSessionId)?.cwd : null;
+  const target = curCwd || tsSftpHostPaths.get(active.id) || '~';
   tsSftpLoadDir(target, active);
 }
 
@@ -5306,6 +5364,13 @@ async function tsSftpUploadBrowserFiles(fileList, dir = tsSftpDirectory) {
   if (isCurrentTsDir(dir)) tsSftpLoadDir(remoteDir);
 }
 
+$('ts-sftp-follow')?.addEventListener('click', () => {
+  sftpFollowCwd = !sftpFollowCwd;
+  saveSetting('sftpFollowCwd', String(sftpFollowCwd));
+  $('ts-sftp-follow')?.classList.toggle('active', sftpFollowCwd);
+  showToast(sftpFollowCwd ? '已开启跟随终端目录 (OSC 7)' : '已关闭跟随终端目录', 'info');
+  if (sftpFollowCwd) syncTermSidebarSftp();
+});
 $('ts-sftp-home')?.addEventListener('click', () => tsSftpLoadDir('~'));
 $('ts-sftp-refresh')?.addEventListener('click', () => tsSftpLoadDir($('ts-sftp-path')?.value || '~'));
 $('ts-sftp-up')?.addEventListener('click', () => {
@@ -5748,6 +5813,347 @@ $('btn-term-broadcast')?.addEventListener('click', async () => {
       : '已关闭广播输入',
     'info'
   );
+});
+
+/* ================= 本地命令历史搜索 / 补全 & 批量执行面板 ================= */
+let cmdHistory = []; // [{ cmd, ts, count, fav, host }] max 500
+let chOpen = false;
+let chItems = [];
+let chSelectedIdx = 0;
+let chSnippetsCache = [];
+
+const CMD_SECRET_RE = /(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|authorization)\s*[:=]|--password\s+\S+|\bmysql\b.*\s-p\S+/i;
+const PROMPT_SECRET_RE = /(password|passphrase|enter pin|verification code|\botp\b|sudo.*password)\s*:?\s*$/i;
+
+function getLastTerminalLine(term) {
+  try {
+    const buf = term?.buffer?.active;
+    if (!buf) return '';
+    const line = buf.getLine(buf.baseY + buf.cursorY);
+    return line ? line.translateToString(true) : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+function shouldRecordCommand(cmd, lastLine = '') {
+  const s = String(cmd || '');
+  if (!s.trim() || s.trim().length < 2) return false;
+  if (s.startsWith(' ')) return false; // 尊重 shell ignorespace 习惯
+  if (s.length > 400 || /[\r\n]/.test(s)) return false;
+  if (CMD_SECRET_RE.test(s)) return false;
+  if (lastLine && PROMPT_SECRET_RE.test(lastLine)) return false;
+  return true;
+}
+
+function recordExecutedCommand(rawCmd, hostLabel = '', lastLine = '') {
+  if (!shouldRecordCommand(rawCmd, lastLine)) return false;
+  const cmd = String(rawCmd).trim();
+  const now = Math.floor(Date.now() / 1000);
+  const existingIdx = cmdHistory.findIndex(it => it.cmd === cmd);
+  if (existingIdx !== -1) {
+    const [existing] = cmdHistory.splice(existingIdx, 1);
+    existing.ts = now;
+    existing.count = (existing.count || 1) + 1;
+    if (hostLabel) existing.host = hostLabel;
+    cmdHistory.unshift(existing);
+  } else {
+    cmdHistory.unshift({ cmd, ts: now, count: 1, fav: false, host: hostLabel || '' });
+  }
+  cmdHistory.sort((a, b) => (Number(!!b.fav) - Number(!!a.fav)) || ((b.ts || 0) - (a.ts || 0)));
+  if (cmdHistory.length > 500) {
+    const favs = cmdHistory.filter(it => it.fav);
+    const nonFavs = cmdHistory.filter(it => !it.fav).slice(0, Math.max(0, 500 - favs.length));
+    cmdHistory = [...favs, ...nonFavs];
+  }
+  saveSetting('cmdHistory', cmdHistory);
+  return true;
+}
+
+function trackTerminalCommandInput(id, data) {
+  const s = sessions.get(id);
+  if (!s || !data || s.disconnected) return;
+  if (s.term?.buffer?.active?.type === 'alternate') { s._cmdBuf = ''; return; }
+  const str = String(data);
+  if (str.includes('\x03') || str.includes('\x15')) { s._cmdBuf = ''; return; }
+  if (str.startsWith('\x1b')) { s._cmdBuf = ''; return; }
+  if (typeof s._cmdBuf !== 'string') s._cmdBuf = '';
+  for (const ch of str) {
+    if (ch === '\r' || ch === '\n') {
+      const lastLine = getLastTerminalLine(s.term);
+      recordExecutedCommand(s._cmdBuf, s.name, lastLine);
+      s._cmdBuf = '';
+    } else if (ch === '\x7f' || ch === '\b') {
+      s._cmdBuf = s._cmdBuf.slice(0, -1);
+    } else if (ch >= ' ') {
+      if (s._cmdBuf.length < 420) s._cmdBuf += ch;
+    }
+  }
+}
+
+function buildCmdHistoryItems(query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  const seen = new Set();
+  const list = [];
+  for (const it of cmdHistory) {
+    if (q && !it.cmd.toLowerCase().includes(q) && !(it.host || '').toLowerCase().includes(q)) continue;
+    seen.add(it.cmd);
+    list.push({ kind: 'history', cmd: it.cmd, fav: !!it.fav, ts: it.ts || 0, count: it.count || 1, host: it.host || '', label: '' });
+  }
+  for (const sn of chSnippetsCache) {
+    const cmd = String(sn.command || '').trim();
+    if (!cmd || seen.has(cmd)) continue;
+    if (q && !cmd.toLowerCase().includes(q) && !String(sn.label || '').toLowerCase().includes(q)) continue;
+    seen.add(cmd);
+    list.push({ kind: 'snippet', cmd, fav: false, ts: 0, count: 0, host: sn.group_name || '', label: sn.label || '' });
+  }
+  return list.slice(0, 80);
+}
+
+function renderCmdHistoryList() {
+  const listEl = $('ch-list');
+  const metaEl = $('ch-meta');
+  if (!listEl) return;
+  const q = $('ch-search')?.value || '';
+  chItems = buildCmdHistoryItems(q);
+  if (chSelectedIdx >= chItems.length) chSelectedIdx = Math.max(0, chItems.length - 1);
+  if (metaEl) metaEl.textContent = `${chItems.length} 条记录`;
+  listEl.innerHTML = '';
+  if (!chItems.length) {
+    listEl.innerHTML = '<div class="ts-empty">暂无匹配的命令历史或 Snippet</div>';
+    return;
+  }
+  chItems.forEach((it, idx) => {
+    const row = document.createElement('div');
+    row.className = 'ch-row' + (idx === chSelectedIdx ? ' selected' : '');
+    const metaText = it.kind === 'snippet'
+      ? `Snippet · ${it.label}`
+      : [it.host, it.ts ? timeAgo(it.ts) : ''].filter(Boolean).join(' · ');
+    row.innerHTML =
+      `<span class="ch-cmd mono">${escapeHtml(it.cmd)}</span>` +
+      `<span class="ch-meta">${escapeHtml(metaText)}</span>` +
+      `<span class="ch-acts">` +
+      (it.kind === 'history'
+        ? `<button type="button" class="ch-act act-fav${it.fav ? ' fav' : ''}" title="${it.fav ? '取消收藏' : '收藏常用命令'}">★</button>` +
+          `<button type="button" class="ch-act act-snip" title="存为 Snippet">+</button>` +
+          `<button type="button" class="ch-act danger act-del" title="删除记录">×</button>`
+        : '') +
+      `</span>`;
+    row.addEventListener('click', e => {
+      if (e.target.closest?.('button')) return;
+      applyCmdHistoryItem(it, e.shiftKey);
+    });
+    row.querySelector('.act-fav')?.addEventListener('click', e => {
+      e.stopPropagation();
+      const target = cmdHistory.find(x => x.cmd === it.cmd);
+      if (!target) return;
+      target.fav = !target.fav;
+      cmdHistory.sort((a, b) => (Number(!!b.fav) - Number(!!a.fav)) || ((b.ts || 0) - (a.ts || 0)));
+      saveSetting('cmdHistory', cmdHistory);
+      renderCmdHistoryList();
+    });
+    row.querySelector('.act-snip')?.addEventListener('click', async e => {
+      e.stopPropagation();
+      try {
+        await invoke('snippet_save', { input: { id: null, label: it.cmd.slice(0, 28), group_name: '默认', command: it.cmd } });
+        chSnippetsCache = await invoke('snippet_list').catch(() => chSnippetsCache);
+        showToast('已保存为 Snippet', 'info');
+      } catch (err) { showToast(`保存失败: ${err}`); }
+    });
+    row.querySelector('.act-del')?.addEventListener('click', e => {
+      e.stopPropagation();
+      cmdHistory = cmdHistory.filter(x => x.cmd !== it.cmd);
+      saveSetting('cmdHistory', cmdHistory);
+      renderCmdHistoryList();
+    });
+    listEl.appendChild(row);
+  });
+}
+
+function applyCmdHistoryItem(item, exec = false) {
+  if (!item || !activeSessionId) return;
+  const sid = activeSessionId;
+  closeCmdHistoryPopup();
+  sendTerminalInput(sid, exec ? item.cmd + '\n' : item.cmd);
+  sessions.get(sid)?.term.focus();
+}
+
+async function openCmdHistoryPopup() {
+  const popup = $('cmd-history-popup');
+  if (!popup) return;
+  chOpen = true;
+  chSelectedIdx = 0;
+  popup.hidden = false;
+  $('btn-term-history')?.classList.add('active');
+  try { chSnippetsCache = await invoke('snippet_list'); } catch (e) { chSnippetsCache = []; }
+  const inp = $('ch-search');
+  if (inp) {
+    inp.value = '';
+    renderCmdHistoryList();
+    setTimeout(() => inp.focus(), 20);
+  } else {
+    renderCmdHistoryList();
+  }
+}
+
+function closeCmdHistoryPopup() {
+  const popup = $('cmd-history-popup');
+  chOpen = false;
+  if (popup) popup.hidden = true;
+  $('btn-term-history')?.classList.remove('active');
+  if (activeSessionId) sessions.get(activeSessionId)?.term.focus();
+}
+
+$('btn-term-history')?.addEventListener('click', () => chOpen ? closeCmdHistoryPopup() : openCmdHistoryPopup());
+$('ch-close-btn')?.addEventListener('click', closeCmdHistoryPopup);
+$('ch-search')?.addEventListener('input', () => { chSelectedIdx = 0; renderCmdHistoryList(); });
+$('ch-search')?.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (chItems.length) { chSelectedIdx = (chSelectedIdx + 1) % chItems.length; renderCmdHistoryList(); }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (chItems.length) { chSelectedIdx = (chSelectedIdx - 1 + chItems.length) % chItems.length; renderCmdHistoryList(); }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    if (chItems[chSelectedIdx]) applyCmdHistoryItem(chItems[chSelectedIdx], e.shiftKey);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeCmdHistoryPopup();
+  }
+});
+
+/* ---- 批量执行面板（Compose Pane） ---- */
+let batchOpen = false;
+const batchSelectedIds = new Set();
+
+function getLiveBatchSessions() {
+  return [...sessions.entries()].filter(([, sv]) => sv && !sv.disconnected && !sv.manualClose);
+}
+
+function renderBatchBar() {
+  const bar = $('batch-exec-bar');
+  if (!bar) return;
+  bar.hidden = !batchOpen;
+  $('btn-term-batch')?.classList.toggle('active', batchOpen);
+  if (!batchOpen) return;
+
+  const live = getLiveBatchSessions();
+  const liveSet = new Set(live.map(([sid]) => sid));
+  for (const sid of [...batchSelectedIds]) {
+    if (!liveSet.has(sid)) batchSelectedIds.delete(sid);
+  }
+
+  const wrap = $('batch-targets');
+  if (wrap) {
+    wrap.innerHTML = '';
+    if (!live.length) {
+      wrap.innerHTML = '<span style="font-size:11px;color:var(--text-muted)">暂无在线会话</span>';
+    } else {
+      live.forEach(([sid, sv]) => {
+        const label = document.createElement('label');
+        label.className = 'batch-chip';
+        const chk = document.createElement('input');
+        chk.type = 'checkbox';
+        chk.checked = batchSelectedIds.has(sid);
+        chk.addEventListener('change', () => {
+          if (chk.checked) batchSelectedIds.add(sid);
+          else batchSelectedIds.delete(sid);
+          updateBatchCountPill();
+        });
+        const txt = document.createElement('span');
+        txt.textContent = sv.name;
+        label.appendChild(chk);
+        label.appendChild(txt);
+        wrap.appendChild(label);
+      });
+    }
+  }
+  updateBatchCountPill();
+}
+
+function updateBatchCountPill() {
+  const pill = $('batch-count-pill');
+  if (!pill) return;
+  const n = batchSelectedIds.size;
+  pill.textContent = `${n} 台`;
+  pill.className = 'pill ' + (n >= 2 ? 'warn' : 'info');
+}
+
+function toggleBatchBar(force) {
+  batchOpen = typeof force === 'boolean' ? force : !batchOpen;
+  if (batchOpen && batchSelectedIds.size === 0) {
+    const defaults = paneIds.length > 1 ? paneIds : (activeSessionId ? [activeSessionId] : []);
+    defaults.forEach(sid => {
+      const sv = sessions.get(sid);
+      if (sv && !sv.disconnected && !sv.manualClose) batchSelectedIds.add(sid);
+    });
+  }
+  renderBatchBar();
+  requestAnimationFrame(() => paneIds.forEach(pid => sessions.get(pid)?.fit.fit()));
+  if (batchOpen) setTimeout(() => $('batch-cmd-input')?.focus(), 20);
+}
+
+async function executeBatchCommand(runNow = false) {
+  const raw = $('batch-cmd-input')?.value || '';
+  if (!raw) { showToast('请输入要发送的命令', 'info'); return 0; }
+  const targets = [...batchSelectedIds].filter(sid => {
+    const sv = sessions.get(sid);
+    return sv && !sv.disconnected && !sv.manualClose;
+  });
+  if (!targets.length) { showToast('请先勾选至少一个在线目标会话', 'info'); return 0; }
+
+  const isMultiLine = /\r?\n/.test(raw) && raw.split(/\r?\n/).filter(l => l.trim()).length >= 2;
+  if (runNow && targets.length >= 2 && isMultiLine) {
+    const ok = await showConfirm({
+      title: `向 ${targets.length} 台主机执行多行脚本`,
+      message: `将把多行命令同时发送到 ${targets.map(id => sessions.get(id)?.name || id).join('、')} 并回车执行，确认继续？`,
+      confirmText: '确认执行',
+      danger: true,
+    });
+    if (!ok) return 0;
+  }
+
+  const text = runNow ? (raw.endsWith('\n') ? raw : raw + '\n') : raw;
+  const payload = toBase64(new TextEncoder().encode(text));
+  targets.forEach(sid => {
+    invoke('ssh_write', { id: sid, data: payload }).catch(() => {});
+  });
+  if (runNow) recordExecutedCommand(raw.trim(), `${targets.length} 台主机`, '');
+  showToast(`已${runNow ? '发送并执行' : '发送'}到 ${targets.length} 台主机`, 'info');
+  return targets.length;
+}
+
+$('btn-term-batch')?.addEventListener('click', () => toggleBatchBar());
+$('batch-close-btn')?.addEventListener('click', () => toggleBatchBar(false));
+$('batch-sel-all')?.addEventListener('click', () => {
+  batchSelectedIds.clear();
+  getLiveBatchSessions().forEach(([sid]) => batchSelectedIds.add(sid));
+  renderBatchBar();
+});
+$('batch-sel-ws')?.addEventListener('click', () => {
+  batchSelectedIds.clear();
+  const pool = paneIds.length > 1 ? paneIds : (activeSessionId ? [activeSessionId] : []);
+  pool.forEach(sid => {
+    const sv = sessions.get(sid);
+    if (sv && !sv.disconnected && !sv.manualClose) batchSelectedIds.add(sid);
+  });
+  renderBatchBar();
+});
+$('batch-sel-none')?.addEventListener('click', () => {
+  batchSelectedIds.clear();
+  renderBatchBar();
+});
+$('batch-send-raw')?.addEventListener('click', () => executeBatchCommand(false));
+$('batch-send-exec')?.addEventListener('click', () => executeBatchCommand(true));
+$('batch-cmd-input')?.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    executeBatchCommand(true);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    toggleBatchBar(false);
+  }
 });
 
 function syncReconnectBanner() {
