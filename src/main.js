@@ -8068,7 +8068,7 @@ $('btn-vault-disable')?.addEventListener('click', () => {
 });
 
 /* ================= 版本管理与 GitHub 更新检查 ================= */
-let appVersionMeta = { version: '0.2.0', repo: 'Eilens/termix', releases_url: 'https://github.com/Eilens/termix/releases' };
+let appVersionMeta = { version: '0.3.0', repo: 'Eilens/termix', releases_url: 'https://github.com/Eilens/termix/releases' };
 let latestUpdateResult = null;
 let updateCheckInFlight = false;
 

@@ -1,6 +1,6 @@
 [package]
 name = "termix"
-version = "0.2.0"
+version = "0.3.0"
 description = "Termix — lightweight cross-platform SSH terminal client"
 authors = ["TeleAgent"]
 edition = "2021"
