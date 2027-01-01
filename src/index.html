@@ -26,6 +26,9 @@
     </div>
     <div class="topbar-spacer"></div>
     <div class="topbar-right">
+      <button id="btn-quick-palette" class="topbar-icon-btn always-show" title="快速跳转命令面板 (Ctrl+Shift+P / 非终端 Ctrl+K)">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      </button>
       <button id="btn-topbar-sidebar" class="topbar-icon-btn" data-i18n-title="ts.toggle_tip" title="主题与字体">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/><circle cx="7.5" cy="10.5" r="1" fill="currentColor"/><circle cx="12" cy="7.5" r="1" fill="currentColor"/><circle cx="16.5" cy="10.5" r="1" fill="currentColor"/><circle cx="8.5" cy="15.5" r="1" fill="currentColor"/></svg>
       </button>
@@ -199,6 +202,7 @@
               <div class="mon-item"><span class="mon-lbl">LOAD</span><span id="mon-load-val" class="mon-val mono">--</span></div>
               <div class="mon-item"><span class="mon-lbl">NET</span><span id="mon-net-val" class="mon-val mono">↓0 ↑0</span></div>
               <div class="mon-item mon-up"><span id="mon-up-val" class="mon-val mono">--</span></div>
+              <button id="btn-mon-ops" class="ws-btn" type="button" data-i18n="ops.open" title="打开轻量运维面板（进程 / 端口 / Docker / 服务）">运维面板</button>
             </div>
             <div id="term-stack"></div>
             <!-- 终端内查找浮层（Ctrl+Shift+F） -->
@@ -352,8 +356,9 @@
             </div>
           </div>
 
-          <!-- 右侧面板：对标 Termix（Snippets / History / Themes & Font） -->
+          <!-- 右侧面板：对标 Termix（SFTP / Snippets / History / Themes & Font） -->
           <aside id="term-sidebar" hidden>
+            <div id="ts-resizer" class="ts-resizer" title="拖动调整侧边栏宽度（双击恢复默认）"></div>
             <div class="ts-header">
               <div class="ts-tabs">
                 <button class="ts-tab-btn" data-ts-tab="sftp" title="SFTP 文件管理器">
@@ -852,6 +857,49 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
     <div class="editor-foot">
       <span id="editor-status-text">就绪</span>
       <span id="editor-cursor-info" class="mono">行 1, 列 1 · UTF-8</span>
+    </div>
+  </div>
+</div>
+
+<!-- 全局快速跳转命令面板（Ctrl+Shift+P / 非终端 Ctrl+K） -->
+<div id="palette-overlay" hidden>
+  <div id="palette-card" class="modal-card">
+    <div class="palette-head">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input id="palette-input" type="text" class="palette-input" data-i18n-placeholder="palette.ph" placeholder="搜索主机、已打开标签、工作区、Snippets 或操作…">
+    </div>
+    <div id="palette-list" class="palette-list"></div>
+    <div class="palette-foot">
+      <span id="palette-count">0 项</span>
+      <span class="mono">↑↓ 选择 · Enter 跳转/执行 · Esc 关闭</span>
+    </div>
+  </div>
+</div>
+
+<!-- 轻量无 Agent 运维面板（进程 / 端口 / Docker / Systemd 服务） -->
+<div id="ops-modal-overlay" hidden>
+  <div id="ops-modal" class="modal-card">
+    <div class="editor-head">
+      <div class="editor-title-wrap">
+        <span class="editor-file-name" data-i18n="ops.title">服务器运维面板</span>
+        <span id="ops-host-pill" class="pill info"></span>
+      </div>
+      <div class="editor-head-actions">
+        <button id="ops-refresh-btn" class="ws-btn" type="button" data-i18n="logs.refresh">刷新</button>
+        <button id="ops-close-btn" class="ts-close-btn" type="button" data-i18n-title="common.close" title="关闭">×</button>
+      </div>
+    </div>
+    <div class="ops-tabs-row">
+      <button class="ws-btn ops-tab active" type="button" data-ops-kind="procs" data-i18n="ops.procs">进程</button>
+      <button class="ws-btn ops-tab" type="button" data-ops-kind="ports" data-i18n="ops.ports">端口</button>
+      <button class="ws-btn ops-tab" type="button" data-ops-kind="docker" data-i18n="ops.docker">Docker</button>
+      <button class="ws-btn ops-tab" type="button" data-ops-kind="services" data-i18n="ops.services">服务</button>
+      <input id="ops-filter" type="text" class="ts-search-input ops-filter" placeholder="筛选结果…">
+    </div>
+    <pre id="ops-output" class="ops-output mono">加载中…</pre>
+    <div class="editor-foot">
+      <span id="ops-status">无 Agent 只读巡检（复用当前 SSH 连接）</span>
+      <span class="mono">Esc 关闭</span>
     </div>
   </div>
 </div>

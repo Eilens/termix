@@ -1070,7 +1070,8 @@ function syncWorkspaceTab() {
       const btn = document.createElement('button');
       const isCur = ws.id === activeWorkspaceId;
       if (isCur || (!activeWorkspaceId && idx === 0)) btn.id = 'workspace-tab';
-      btn.className = 'workspace-tab' + (inTerm && isCur ? ' active' : '');
+      const hasUnread = ws.paneIds.some(pid => sessions.get(pid)?.hasUnread);
+      btn.className = 'workspace-tab' + (inTerm && isCur ? ' active' : '') + (hasUnread && !(inTerm && isCur) ? ' has-unread' : '');
       if (btn.dataset) btn.dataset.wsId = ws.id;
       btn.title = `${ws.name}（${ws.paneIds.length} 窗格，右键管理）`;
       btn.innerHTML =
@@ -1357,6 +1358,10 @@ function applySplitLayout() {
       maxBtn.title = isMax && sid === maximizedPaneId ? '恢复分屏布局' : '临时最大化此窗格';
     }
     s.tabEl.classList.toggle('active', inTerm && vis);
+    if (inTerm && vis && s.hasUnread) {
+      s.hasUnread = false;
+      s.tabEl.querySelector?.('.dot')?.classList?.remove?.('unread');
+    }
     const bn = s.holder.querySelector('.pane-badge-name');
     if (bn) bn.textContent = s.name;
   });
@@ -2135,6 +2140,15 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
     sess.unlistenData = await listen(`ssh-data-${id}`, ev => {
       // xterm 负责跨包 UTF-8 和 ANSI 解析，高亮只读已解析的缓冲区。
       sess.term.write(fromBase64(ev.payload));
+      const visibleNow = $('term-view')?.classList.contains('active') && paneIds.includes(id);
+      if (!visibleNow && !sess.disconnected && !sess.manualClose) {
+        if (!sess.hasUnread) {
+          sess.hasUnread = true;
+          sess.tabEl.querySelector?.('.dot')?.classList?.add?.('unread');
+          const ws = findWorkspaceBySession(id);
+          if (ws && ws.id !== activeWorkspaceId) syncWorkspaceTab();
+        }
+      }
     });
     sess.unlistenClosed = await listen(`ssh-closed-${id}`, () => {
       if (sess.manualClose || sess.disconnected) return;
@@ -3042,6 +3056,8 @@ $('modal-overlay').addEventListener('mousedown', e => { if (e.target === $('moda
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     hideHostCtxMenu();
+    if ($('palette-overlay') && !$('palette-overlay').hidden) { closeQuickPalette(); return; }
+    if ($('ops-modal-overlay') && !$('ops-modal-overlay').hidden) { closeOpsPanel(); return; }
     if ($('editor-modal-overlay') && !$('editor-modal-overlay').hidden) { closeRemoteEditor(); return; }
     if ($('cmd-history-popup') && !$('cmd-history-popup').hidden) { closeCmdHistoryPopup(); return; }
     if (!$('sub-modal-overlay').hidden) closeSubModal();
@@ -4590,6 +4606,10 @@ async function loadSettings() {
     if (all.qcVisible != null) qcVisible = all.qcVisible !== 'false';
     if (all.tsOpen != null) tsOpen = all.tsOpen === 'true';
     if (all.tsActiveTab) tsActiveTab = all.tsActiveTab;
+    if (all.sidebarWidth) {
+      const w = parseInt(all.sidebarWidth, 10);
+      if (Number.isFinite(w)) sidebarWidth = Math.max(220, Math.min(560, w));
+    }
     if (all.sftpFollowCwd != null) sftpFollowCwd = all.sftpFollowCwd !== 'false';
     if (all.cmdHistory) {
       try {
@@ -4809,6 +4829,13 @@ document.addEventListener('keydown', async e => {
   const match = id => sc[id] && sc[id].toLowerCase() === combo.toLowerCase();
 
   if (match('newHost')) { e.preventDefault(); openModalForNew(); }
+  else if (
+    ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && lk === 'p') ||
+    ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && lk === 'k' && !inTerm)
+  ) {
+    e.preventDefault();
+    openQuickPalette();
+  }
   else if (e.ctrlKey && e.shiftKey && !e.altKey && lk === 'r' && inTerm && activeSessionId && sessions.has(activeSessionId)) {
     e.preventDefault();
     openCmdHistoryPopup();
@@ -4853,14 +4880,18 @@ document.addEventListener('keydown', async e => {
 
 /* ================= 终端右侧栏（Themes & Font / Snippets / History） ================= */
 let tsOpen = false;
-let tsActiveTab = 'themes'; // 'themes' | 'snippets' | 'history'
+let tsActiveTab = 'themes'; // 'sftp' | 'themes' | 'snippets' | 'history'
 let tsFontSubOpen = false;
+let sidebarWidth = null;
 
 function syncTermSidebarState() {
   const sidebar = $('term-sidebar');
   if (!sidebar) return;
   sidebar.hidden = !tsOpen;
   sidebar.classList?.toggle?.('ts-wide', tsOpen && tsActiveTab === 'sftp');
+  if (sidebar.style) {
+    sidebar.style.width = (tsOpen && sidebarWidth) ? `${sidebarWidth}px` : '';
+  }
   $('btn-term-sftp')?.classList.toggle('active', tsOpen && tsActiveTab === 'sftp');
   $('btn-term-theme')?.classList.toggle('active', tsOpen && tsActiveTab === 'themes');
   $('btn-topbar-sidebar')?.classList.toggle('active', tsOpen);
@@ -6123,6 +6154,294 @@ async function executeBatchCommand(runNow = false) {
   showToast(`已${runNow ? '发送并执行' : '发送'}到 ${targets.length} 台主机`, 'info');
   return targets.length;
 }
+
+/* ---- 侧边栏自由拖拽调宽 + 记忆宽度 ---- */
+(function initSidebarResizer() {
+  const handle = $('ts-resizer');
+  const sidebar = $('term-sidebar');
+  if (!handle || !sidebar) return;
+  handle.addEventListener('dblclick', e => {
+    e.preventDefault();
+    sidebarWidth = null;
+    saveSetting('sidebarWidth', '');
+    syncTermSidebarState();
+    requestAnimationFrame(() => paneIds.forEach(pid => sessions.get(pid)?.fit.fit()));
+  });
+  handle.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebar.getBoundingClientRect().width || 300;
+    const pointerId = e.pointerId;
+    handle.classList.add('dragging');
+    try { if (pointerId != null) handle.setPointerCapture?.(pointerId); } catch (_) {}
+    let raf = false;
+    const onMove = mv => {
+      if (pointerId != null && mv.pointerId != null && mv.pointerId !== pointerId) return;
+      sidebarWidth = Math.max(220, Math.min(560, Math.round(startW + (startX - mv.clientX))));
+      sidebar.style.width = `${sidebarWidth}px`;
+      if (!raf) {
+        raf = true;
+        requestAnimationFrame(() => { raf = false; paneIds.forEach(pid => sessions.get(pid)?.fit.fit()); });
+      }
+    };
+    const onEnd = mv => {
+      if (pointerId != null && mv?.pointerId != null && mv.pointerId !== pointerId) return;
+      document.removeEventListener('pointermove', onMove, true);
+      document.removeEventListener('pointerup', onEnd, true);
+      document.removeEventListener('pointercancel', onEnd, true);
+      handle.classList.remove('dragging');
+      if (sidebarWidth) saveSetting('sidebarWidth', String(sidebarWidth));
+      requestAnimationFrame(() => paneIds.forEach(pid => sessions.get(pid)?.fit.fit()));
+    };
+    document.addEventListener('pointermove', onMove, true);
+    document.addEventListener('pointerup', onEnd, true);
+    document.addEventListener('pointercancel', onEnd, true);
+  });
+})();
+
+/* ================= 全局快速跳转命令面板（Ctrl+Shift+P / 非终端 Ctrl+K） ================= */
+let paletteOpen = false;
+let paletteItems = [];
+let paletteSelectedIdx = 0;
+let paletteSnippetsCache = [];
+
+function buildPaletteItems(query = '') {
+  const q = String(query || '').trim().toLowerCase();
+  const list = [];
+  const push = item => {
+    const hay = `${item.kindLabel} ${item.title} ${item.sub || ''}`.toLowerCase();
+    if (!q || hay.includes(q)) list.push(item);
+  };
+
+  // 打开的工作区
+  workspaces.forEach(w => {
+    push({
+      kindLabel: '工作区',
+      title: w.name,
+      sub: `${w.paneIds.length} 窗格`,
+      action: () => activateWorkspace(w.id),
+    });
+  });
+
+  // 打开的会话
+  sessions.forEach((sv, sid) => {
+    push({
+      kindLabel: '会话',
+      title: sv.name,
+      sub: sv.disconnected ? '已断开' : '在线',
+      action: () => activateSession(sid),
+    });
+  });
+
+  // 工作区模板
+  savedWorkspaceTemplates.forEach(tpl => {
+    push({
+      kindLabel: '模板',
+      title: tpl.name,
+      sub: `${tpl.panes.length} 窗格`,
+      action: () => launchWorkspaceTemplate(tpl),
+    });
+  });
+
+  // 已保存主机
+  allHosts.forEach(h => {
+    push({
+      kindLabel: '主机',
+      title: h.label || `${h.username}@${h.hostname}`,
+      sub: `${h.username}@${h.hostname}:${h.port || 22}`,
+      action: () => connectSavedHost(h),
+    });
+  });
+
+  // Snippets
+  paletteSnippetsCache.forEach(sn => {
+    push({
+      kindLabel: 'Snippet',
+      title: sn.label,
+      sub: sn.command,
+      action: () => {
+        if (!activeSessionId) return showToast('请先打开一个终端会话', 'info');
+        sendTerminalInput(activeSessionId, sn.command);
+        switchView('term');
+        sessions.get(activeSessionId)?.term.focus();
+      },
+    });
+  });
+
+  // 快捷动作
+  const actions = [
+    { title: '新建主机 / 快速连接', sub: 'Ctrl+Shift+N', action: () => openModalForNew() },
+    { title: '打开本地终端', sub: localShellLabel(appSettings.localShell || runtimePlatform.default_shell), action: () => $('btn-local-cmd')?.click() },
+    { title: '切换侧边 SFTP 文件管理器', sub: 'Terminal Files', action: () => { switchView('term'); toggleTermSidebar('sftp'); } },
+    { title: '打开命令历史搜索', sub: 'Ctrl+Shift+R', action: () => { if (activeSessionId) { switchView('term'); openCmdHistoryPopup(); } else showToast('请先打开一个终端会话', 'info'); } },
+    { title: '打开批量执行面板', sub: 'Compose Pane', action: () => { switchView('term'); toggleBatchBar(true); } },
+    { title: '打开服务器运维面板', sub: '进程 / 端口 / Docker / 服务', action: () => openOpsPanel() },
+    { title: '切换到 SFTP 页面', sub: 'Full SFTP', action: () => switchView('sftp') },
+    { title: '切换到端口转发', sub: 'Port Forwarding', action: () => switchView('forwarding') },
+    { title: '打开设置', sub: 'Settings', action: () => switchView('settings') },
+    { title: '切换语言（中文 / English）', sub: appSettings.lang === 'zh-CN' ? '→ English' : '→ 简体中文', action: () => {
+      appSettings.lang = appSettings.lang === 'zh-CN' ? 'en-US' : 'zh-CN';
+      window.currentLang = appSettings.lang;
+      saveSetting('lang', appSettings.lang);
+      window.applyI18n?.();
+    } },
+  ];
+  actions.forEach(a => push({ kindLabel: '操作', ...a }));
+
+  return list.slice(0, 60);
+}
+
+function renderPaletteList() {
+  const listEl = $('palette-list');
+  const countEl = $('palette-count');
+  if (!listEl) return;
+  paletteItems = buildPaletteItems($('palette-input')?.value || '');
+  if (paletteSelectedIdx >= paletteItems.length) paletteSelectedIdx = Math.max(0, paletteItems.length - 1);
+  if (countEl) countEl.textContent = `${paletteItems.length} 项`;
+  listEl.innerHTML = '';
+  if (!paletteItems.length) {
+    listEl.innerHTML = '<div class="ts-empty">没有匹配项</div>';
+    return;
+  }
+  paletteItems.forEach((it, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'palette-row' + (idx === paletteSelectedIdx ? ' selected' : '');
+    btn.innerHTML =
+      `<span class="palette-kind">${escapeHtml(it.kindLabel)}</span>` +
+      `<span class="palette-title">${escapeHtml(it.title)}</span>` +
+      `<span class="palette-sub mono">${escapeHtml(it.sub || '')}</span>`;
+    btn.addEventListener('click', () => {
+      closeQuickPalette();
+      it.action?.();
+    });
+    listEl.appendChild(btn);
+  });
+}
+
+async function openQuickPalette() {
+  const overlay = $('palette-overlay');
+  if (!overlay) return;
+  paletteOpen = true;
+  paletteSelectedIdx = 0;
+  overlay.hidden = false;
+  if (!allHosts.length) {
+    try { allHosts = await invoke('host_list'); } catch (e) {}
+  }
+  try { paletteSnippetsCache = await invoke('snippet_list'); } catch (e) { paletteSnippetsCache = []; }
+  const inp = $('palette-input');
+  if (inp) {
+    inp.value = '';
+    renderPaletteList();
+    setTimeout(() => inp.focus(), 20);
+  } else {
+    renderPaletteList();
+  }
+}
+
+function closeQuickPalette() {
+  paletteOpen = false;
+  const overlay = $('palette-overlay');
+  if (overlay) overlay.hidden = true;
+}
+
+$('btn-quick-palette')?.addEventListener('click', openQuickPalette);
+$('palette-overlay')?.addEventListener('mousedown', e => {
+  if (e.target === $('palette-overlay')) closeQuickPalette();
+});
+$('palette-input')?.addEventListener('input', () => { paletteSelectedIdx = 0; renderPaletteList(); });
+$('palette-input')?.addEventListener('keydown', e => {
+  if (e.key === 'ArrowDown') {
+    e.preventDefault();
+    if (paletteItems.length) { paletteSelectedIdx = (paletteSelectedIdx + 1) % paletteItems.length; renderPaletteList(); }
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault();
+    if (paletteItems.length) { paletteSelectedIdx = (paletteSelectedIdx - 1 + paletteItems.length) % paletteItems.length; renderPaletteList(); }
+  } else if (e.key === 'Enter') {
+    e.preventDefault();
+    const it = paletteItems[paletteSelectedIdx];
+    if (it) { closeQuickPalette(); it.action?.(); }
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    closeQuickPalette();
+  }
+});
+
+/* ================= 轻量无 Agent 服务器运维面板 ================= */
+let opsKind = 'procs';
+let opsRawText = '';
+let opsRev = 0;
+let opsSessionId = null;
+
+function renderOpsFiltered() {
+  const outEl = $('ops-output');
+  if (!outEl) return;
+  const q = ($('ops-filter')?.value || '').trim().toLowerCase();
+  if (!opsRawText) { outEl.textContent = '（无输出）'; return; }
+  if (opsRawText.trim() === '__NO_DOCKER__') { outEl.textContent = '未检测到 Docker CLI。'; return; }
+  if (opsRawText.trim() === '__NO_SYSTEMD__') { outEl.textContent = '未检测到 systemctl / systemd。'; return; }
+  if (!q) { outEl.textContent = opsRawText; return; }
+  const lines = opsRawText.split(/\r?\n/);
+  const filtered = lines.filter((line, idx) => (opsKind === 'procs' && idx === 0) || line.toLowerCase().includes(q));
+  outEl.textContent = filtered.length ? filtered.join('\n') : '（无匹配行）';
+}
+
+async function loadOpsKind(kind = opsKind) {
+  opsKind = kind;
+  document.querySelectorAll('.ops-tab').forEach(b => b.classList.toggle('active', b.dataset.opsKind === opsKind));
+  const outEl = $('ops-output');
+  const statusEl = $('ops-status');
+  if (!opsSessionId) return;
+  const myRev = ++opsRev;
+  if (outEl) outEl.textContent = '正在采集…';
+  if (statusEl) statusEl.textContent = '正在通过当前 SSH 会话执行只读巡检…';
+  try {
+    const text = await invoke('ops_inspect', { sessionId: opsSessionId, kind: opsKind });
+    if (myRev !== opsRev) return;
+    opsRawText = text || '';
+    renderOpsFiltered();
+    const now = new Date();
+    const p = n => String(n).padStart(2, '0');
+    if (statusEl) statusEl.textContent = `已刷新 ${p(now.getHours())}:${p(now.getMinutes())}:${p(now.getSeconds())}（只读无 Agent）`;
+  } catch (err) {
+    if (myRev !== opsRev) return;
+    opsRawText = '';
+    if (outEl) outEl.textContent = `采集失败：${err}`;
+    if (statusEl) statusEl.textContent = '巡检失败';
+  }
+}
+
+function openOpsPanel() {
+  const sess = activeSessionId ? sessions.get(activeSessionId) : null;
+  if (!sess || sess.disconnected || sess.meta?.kind !== 'saved' || sess.meta?.interactiveOnly) {
+    showToast('仅对已保存 SSH 主机会话可用（堡垒机仅交互模式不支持）', 'info');
+    return;
+  }
+  const overlay = $('ops-modal-overlay');
+  if (!overlay) return;
+  opsSessionId = activeSessionId;
+  if ($('ops-host-pill')) $('ops-host-pill').textContent = sess.name;
+  if ($('ops-filter')) $('ops-filter').value = '';
+  overlay.hidden = false;
+  loadOpsKind(opsKind);
+}
+
+function closeOpsPanel() {
+  opsRev += 1;
+  opsSessionId = null;
+  const overlay = $('ops-modal-overlay');
+  if (overlay) overlay.hidden = true;
+}
+
+$('btn-mon-ops')?.addEventListener('click', openOpsPanel);
+$('ops-close-btn')?.addEventListener('click', closeOpsPanel);
+$('ops-refresh-btn')?.addEventListener('click', () => loadOpsKind(opsKind));
+$('ops-filter')?.addEventListener('input', renderOpsFiltered);
+$('ops-modal-overlay')?.addEventListener('mousedown', e => { if (e.target === $('ops-modal-overlay')) closeOpsPanel(); });
+document.querySelectorAll('.ops-tab').forEach(btn => {
+  btn.addEventListener('click', () => loadOpsKind(btn.dataset.opsKind));
+});
 
 $('btn-term-batch')?.addEventListener('click', () => toggleBatchBar());
 $('batch-close-btn')?.addEventListener('click', () => toggleBatchBar(false));

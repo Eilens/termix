@@ -734,3 +734,35 @@ test('batch execute sends strictly to checked live hosts and confirms multi-line
   run('showConfirm = async () => true;');
   assert.equal(await ctx.executeBatchCommand(true), 2);
 });
+
+test('quick palette searches hosts, workspaces, templates, snippets, and actions', () => {
+  const { ctx, run } = fixture();
+  run(`
+    allHosts = [{ id: 1, label: 'Prod-Nginx', hostname: '10.0.0.1', username: 'root', port: 22 }];
+    sessions.set('s1', { name: 'Prod-Nginx', meta: { kind: 'saved', host: allHosts[0] } });
+    workspaces.push({ id: 'w1', name: 'ProdCluster', paneIds: ['s1', 's2'], splitDir: 'row', colRatio: 0.5, rowRatio: 0.5 });
+    savedWorkspaceTemplates.push({ id: 't1', name: 'NginxOps', panes: [{ kind: 'saved', hostId: 1 }] });
+    paletteSnippetsCache = [{ label: 'Reload Nginx', command: 'nginx -s reload' }];
+  `);
+  const items = [...run('buildPaletteItems("nginx")')];
+  assert.ok(items.some(i => i.kindLabel === '主机' && i.title === 'Prod-Nginx'));
+  assert.ok(items.some(i => i.kindLabel === '模板' && i.title === 'NginxOps'));
+  assert.ok(items.some(i => i.kindLabel === 'Snippet' && i.title === 'Reload Nginx'));
+});
+
+test('ops panel ignores stale responses and handles missing docker/systemd cleanly', async () => {
+  const { $, ctx, pending, run } = fixture();
+  run("opsSessionId = 's1';");
+  const p1 = ctx.loadOpsKind('procs');
+  const p2 = ctx.loadOpsKind('docker');
+  pending[1].resolve('__NO_DOCKER__\n');
+  await p2;
+  pending[0].resolve('PID %CPU COMM\n1 9.0 node\n');
+  await p1;
+  assert.equal($('ops-output').textContent, '未检测到 Docker CLI。');
+
+  const p3 = ctx.loadOpsKind('services');
+  pending[2].resolve('__NO_SYSTEMD__\n');
+  await p3;
+  assert.equal($('ops-output').textContent, '未检测到 systemctl / systemd。');
+});

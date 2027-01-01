@@ -786,6 +786,45 @@ async fn monitor_sample(
     }).await.map_err(|_| "监控采样超时".to_string())?
 }
 
+#[tauri::command]
+async fn ops_inspect(
+    session_id: String,
+    kind: String,
+    mon_store: State<'_, MonitorStore>,
+) -> Result<String, String> {
+    let cmd = match kind.as_str() {
+        "procs" => "ps -eo pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -n 36",
+        "ports" => "(ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null) | head -n 48",
+        "docker" => "if command -v docker >/dev/null 2>&1; then docker ps -a --format '{{.ID}}\\t{{.Names}}\\t{{.Status}}\\t{{.Image}}' 2>&1 | head -n 60; else echo '__NO_DOCKER__'; fi",
+        "services" => "if command -v systemctl >/dev/null 2>&1; then systemctl list-units --type=service --state=running,failed --no-pager --no-legend 2>/dev/null | head -n 60; else echo '__NO_SYSTEMD__'; fi",
+        _ => return Err("不支持的巡检类型".to_string()),
+    };
+    let handle = mon_store.0.lock().await.get(&session_id)
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or_else(|| "会话已关闭或不支持运维巡检".to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        let mut channel = handle.channel_open_session().await.map_err(|e| e.to_string())?;
+        drop(handle);
+        channel.exec(true, cmd).await.map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
+                    let take = data.len().min(128usize * 1024 - out.len());
+                    out.extend_from_slice(&data[..take]);
+                    if out.len() >= 128usize * 1024 {
+                        break;
+                    }
+                }
+                ChannelMsg::Failure => return Err("服务器拒绝执行巡检命令".to_string()),
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(String::from_utf8_lossy(&out).to_string())
+    }).await.map_err(|_| "巡检命令执行超时".to_string())?
+}
+
 // ---------- 主机簿 / Snippets JSON 导入导出备份 ----------
 
 #[tauri::command]
@@ -2338,6 +2377,7 @@ pub fn run() {
             sftp_download,
             sftp_upload,
             monitor_sample,
+            ops_inspect,
             backup_export,
             backup_import,
             app_version_info,
