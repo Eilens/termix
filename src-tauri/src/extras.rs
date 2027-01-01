@@ -166,6 +166,208 @@ pub async fn connect_saved_handle(
     .await
 }
 
+pub async fn connect_saved_handle_rf(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    remote_forwards: crate::ssh::RemoteForwardMap,
+) -> Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String> {
+    let (record, auth) = load_host_auth(db, vault_state, host_id)?;
+    let mut visited = HashSet::new();
+    visited.insert(host_id);
+    connect_handle_with_jump_rf(
+        db.clone(),
+        vault_state,
+        &record.hostname,
+        record.port,
+        &record.username,
+        &auth,
+        record.jump_host_id,
+        None,
+        &mut visited,
+        0,
+        remote_forwards,
+    )
+    .await
+}
+
+/// 递归建立 SSH Handle（支持远端转发回调映射）。
+#[allow(clippy::too_many_arguments)]
+pub fn connect_handle_with_jump_rf<'a>(
+    db: SharedDb,
+    vault_state: &'a vault::VaultState,
+    host: &'a str,
+    port: u16,
+    username: &'a str,
+    auth: &'a Auth,
+    jump_host_id: Option<i64>,
+    progress: Option<ProgressCb>,
+    visited: &'a mut HashSet<i64>,
+    depth: usize,
+    remote_forwards: crate::ssh::RemoteForwardMap,
+) -> Pin<
+    Box<
+        dyn Future<Output = Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String>>
+            + Send
+            + 'a,
+    >,
+> {
+    Box::pin(async move {
+        let Some(jid) = jump_host_id else {
+            let addr = format!("{host}:{port}");
+            let tcp = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                tokio::net::TcpStream::connect(&addr),
+            )
+            .await
+            .map_err(|_| format!("连接 {addr} 超时（12s）"))?
+            .map_err(|e| format!("无法连接到 {addr}: {e}"))?;
+            let _ = tcp.set_nodelay(true);
+            let h = SshSession::connect_over_stream_with_rf(
+                db,
+                tcp,
+                host,
+                port,
+                username,
+                auth,
+                progress,
+                0,
+                remote_forwards,
+            )
+            .await?;
+            return Ok((h, Vec::new()));
+        };
+        if depth >= MAX_JUMP_DEPTH {
+            return Err(format!("跳板机层级超过上限（最多 {MAX_JUMP_DEPTH} 层）"));
+        }
+        if !visited.insert(jid) {
+            return Err(format!("检测到循环跳板机配置（主机 #{jid}）"));
+        }
+        let (jrec, jauth) = load_host_auth(&db, vault_state, jid)?;
+        let (jump_handle, mut keepers) = connect_handle_with_jump(
+            db.clone(),
+            vault_state,
+            &jrec.hostname,
+            jrec.port,
+            &jrec.username,
+            &jauth,
+            jrec.jump_host_id,
+            progress.clone(),
+            visited,
+            depth + 1,
+        )
+        .await?;
+        let channel = jump_handle
+            .channel_open_direct_tcpip(host, port as u32, "127.0.0.1", 0)
+            .await
+            .map_err(|e| format!("跳板机转发到 {host}:{port} 失败: {e}"))?;
+        let target_handle = SshSession::connect_over_stream_with_rf(
+            db,
+            channel.into_stream(),
+            host,
+            port,
+            username,
+            auth,
+            progress,
+            0,
+            remote_forwards,
+        )
+        .await?;
+        keepers.push(jump_handle);
+        Ok((target_handle, keepers))
+    })
+}
+
+/// RFC 1928 SOCKS5 握手（无认证 + CONNECT IPv4 / Domain / IPv6）。
+pub async fn read_socks5_connect_request<S>(stream: &mut S) -> Result<(String, u16), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut ver_n = [0u8; 2];
+    stream
+        .read_exact(&mut ver_n)
+        .await
+        .map_err(|e| format!("读取 SOCKS5 握手头失败: {e}"))?;
+    if ver_n[0] != 0x05 {
+        return Err("仅支持 SOCKS5 协议".into());
+    }
+    let mut methods = vec![0u8; ver_n[1] as usize];
+    stream
+        .read_exact(&mut methods)
+        .await
+        .map_err(|e| format!("读取 SOCKS5 认证方式失败: {e}"))?;
+    if !methods.contains(&0x00) {
+        let _ = stream.write_all(&[0x05, 0xFF]).await;
+        return Err("客户端不支持无认证 SOCKS5".into());
+    }
+    stream
+        .write_all(&[0x05, 0x00])
+        .await
+        .map_err(|e| format!("发送 SOCKS5 握手响应失败: {e}"))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| format!("读取 SOCKS5 请求失败: {e}"))?;
+    if hdr[0] != 0x05 || hdr[1] != 0x01 {
+        let _ = stream
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err("仅支持 SOCKS5 CONNECT 命令".into());
+    }
+    let host = match hdr[3] {
+        0x01 => {
+            let mut ip = [0u8; 4];
+            stream
+                .read_exact(&mut ip)
+                .await
+                .map_err(|e| format!("读取 IPv4 失败: {e}"))?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        0x03 => {
+            let mut len = [0u8; 1];
+            stream
+                .read_exact(&mut len)
+                .await
+                .map_err(|e| format!("读取域名长度失败: {e}"))?;
+            let mut domain = vec![0u8; len[0] as usize];
+            stream
+                .read_exact(&mut domain)
+                .await
+                .map_err(|e| format!("读取域名失败: {e}"))?;
+            String::from_utf8(domain).map_err(|_| "SOCKS5 域名不是有效 UTF-8".to_string())?
+        }
+        0x04 => {
+            let mut ip = [0u8; 16];
+            stream
+                .read_exact(&mut ip)
+                .await
+                .map_err(|e| format!("读取 IPv6 失败: {e}"))?;
+            std::net::Ipv6Addr::from(ip).to_string()
+        }
+        _ => {
+            let _ = stream
+                .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
+            return Err("不支持的 SOCKS5 地址类型".into());
+        }
+    };
+    let mut port_buf = [0u8; 2];
+    stream
+        .read_exact(&mut port_buf)
+        .await
+        .map_err(|e| format!("读取目标端口失败: {e}"))?;
+    let port = u16::from_be_bytes(port_buf);
+    if host.is_empty() || port == 0 {
+        let _ = stream
+            .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await;
+        return Err("无效的 SOCKS5 目标地址".into());
+    }
+    Ok((host, port))
+}
+
 pub async fn open_sftp(
     db: &SharedDb,
     vault_state: &vault::VaultState,
@@ -1100,6 +1302,55 @@ mod tests {
         let invalid = serde_json::to_string(&bundle).unwrap();
         assert!(import_backup_json(&mut source, &vault, &invalid).is_err());
         assert_eq!(db::list_hosts(&source).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parses_socks5_connect_requests() {
+        // IPv4 CONNECT 127.0.0.1:8080
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let t = tokio::spawn(async move {
+            client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, [0x05, 0x00]);
+            client
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x1F, 0x90])
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            read_socks5_connect_request(&mut server).await.unwrap(),
+            ("127.0.0.1".to_string(), 8080)
+        );
+        t.await.unwrap();
+
+        // Domain CONNECT example.com:443
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let t = tokio::spawn(async move {
+            client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).await.unwrap();
+            let mut req = vec![0x05, 0x01, 0x00, 0x03, 11];
+            req.extend_from_slice(b"example.com");
+            req.extend_from_slice(&443u16.to_be_bytes());
+            client.write_all(&req).await.unwrap();
+        });
+        assert_eq!(
+            read_socks5_connect_request(&mut server).await.unwrap(),
+            ("example.com".to_string(), 443)
+        );
+        t.await.unwrap();
+
+        // Rejects non-no-auth
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let t = tokio::spawn(async move {
+            client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut resp = [0u8; 2];
+            client.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp, [0x05, 0xFF]);
+        });
+        assert!(read_socks5_connect_request(&mut server).await.is_err());
+        t.await.unwrap();
     }
 
     #[test]

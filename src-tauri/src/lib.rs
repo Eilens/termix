@@ -2115,50 +2115,154 @@ async fn pf_start(
         let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
         db::get_port_forward(&conn, id)?.ok_or_else(|| format!("转发规则 #{id} 不存在"))?
     };
-    let bind_addr = format!("{}:{}", rule.local_host, rule.local_port);
-    let listener = tokio::net::TcpListener::bind(&bind_addr)
-        .await
-        .map_err(|e| format!("绑定本地端口 {bind_addr} 失败: {e}"))?;
-
     let db_shared = db_state.0.clone();
-    let target_desc = format!("{} -> {}:{}", bind_addr, rule.remote_host, rule.remote_port);
-    let session = extras::connect_saved_handle(&db_shared, &vault_state, rule.host_id).await?;
-    log_event(&db_shared, "ok", &target_desc, &format!("端口转发已启动 ({})", rule.label));
+    let fwd_type = rule.fwd_type.as_str();
 
-    let remote_host = rule.remote_host.clone();
-    let remote_port = rule.remote_port as u32;
-    let local_host = rule.local_host.clone();
-    let local_port = rule.local_port as u32;
-    let handle = Arc::new(TokioMutex::new(session));
-    let join = tauri::async_runtime::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((mut tcp, _)) => {
-                    let h = handle.clone();
-                    let rh = remote_host.clone();
-                    let lh = local_host.clone();
-                    let db_c = db_shared.clone();
-                    let td = target_desc.clone();
-                    tokio::spawn(async move {
-                        let ch = {
-                            let guard = h.lock().await;
-                            guard.0.channel_open_direct_tcpip(rh, remote_port, lh, local_port).await
-                        };
-                        match ch {
-                            Ok(channel) => {
-                                let mut stream = channel.into_stream();
-                                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
-                            }
-                            Err(e) => {
-                                log_event(&db_c, "error", &td, &format!("打开转发通道失败: {e}"));
-                            }
-                        }
-                    });
-                }
-                Err(_) => break,
+    let join = match fwd_type {
+        "remote" => {
+            if rule.remote_port == 0 || rule.local_port == 0 {
+                return Err("请填写有效的远程监听端口与本地目标端口".into());
             }
+            let rf_map: ssh::RemoteForwardMap = Arc::new(Mutex::new(HashMap::new()));
+            let local_target = format!("{}:{}", rule.local_host, rule.local_port);
+            rf_map
+                .lock()
+                .map_err(|_| "内部锁异常".to_string())?
+                .insert(rule.remote_port as u32, local_target.clone());
+            let session =
+                extras::connect_saved_handle_rf(&db_shared, &vault_state, rule.host_id, rf_map.clone())
+                    .await?;
+            let bound_port = session
+                .0
+                .tcpip_forward(rule.remote_host.clone(), rule.remote_port as u32)
+                .await
+                .map_err(|e| format!("远程端口转发请求失败 ({}:{}): {e}", rule.remote_host, rule.remote_port))?;
+            if bound_port != rule.remote_port as u32 && bound_port != 0 {
+                rf_map
+                    .lock()
+                    .map_err(|_| "内部锁异常".to_string())?
+                    .insert(bound_port, local_target.clone());
+            }
+            let target_desc = format!("远程 {}:{} -> 本地 {}", rule.remote_host, rule.remote_port, local_target);
+            log_event(&db_shared, "ok", &target_desc, &format!("远程端口转发 (-R) 已启动 ({})", rule.label));
+            let rhost = rule.remote_host.clone();
+            tauri::async_runtime::spawn(async move {
+                // 保持 SSH 会话存活，直到 pf_stop abort 该任务
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    if session.0.is_closed() {
+                        break;
+                    }
+                }
+                let _ = session.0.cancel_tcpip_forward(rhost, bound_port).await;
+                drop(session.1);
+            })
         }
-    });
+        "dynamic" => {
+            let bind_addr = format!("{}:{}", rule.local_host, rule.local_port);
+            let listener = tokio::net::TcpListener::bind(&bind_addr)
+                .await
+                .map_err(|e| format!("绑定本地 SOCKS5 端口 {bind_addr} 失败: {e}"))?;
+            let target_desc = format!("SOCKS5 {bind_addr}");
+            let session = extras::connect_saved_handle(&db_shared, &vault_state, rule.host_id).await?;
+            log_event(&db_shared, "ok", &target_desc, &format!("动态 SOCKS5 代理 (-D) 已启动 ({})", rule.label));
+            let handle = Arc::new(TokioMutex::new(session));
+            let local_host = rule.local_host.clone();
+            let local_port = rule.local_port as u32;
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((mut tcp, _)) => {
+                            let h = handle.clone();
+                            let lh = local_host.clone();
+                            let db_c = db_shared.clone();
+                            let td = target_desc.clone();
+                            tokio::spawn(async move {
+                                let (dest_host, dest_port) = match extras::read_socks5_connect_request(&mut tcp).await {
+                                    Ok(v) => v,
+                                    Err(_) => return,
+                                };
+                                let ch = {
+                                    let guard = h.lock().await;
+                                    guard
+                                        .0
+                                        .channel_open_direct_tcpip(dest_host, dest_port as u32, lh, local_port)
+                                        .await
+                                };
+                                match ch {
+                                    Ok(channel) => {
+                                        if tokio::io::AsyncWriteExt::write_all(
+                                            &mut tcp,
+                                            &[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+                                        )
+                                        .await
+                                        .is_ok()
+                                        {
+                                            let mut stream = channel.into_stream();
+                                            let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = tokio::io::AsyncWriteExt::write_all(
+                                            &mut tcp,
+                                            &[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
+                                        )
+                                        .await;
+                                        log_event(&db_c, "error", &td, &format!("SOCKS5 转发失败: {e}"));
+                                    }
+                                }
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        }
+        _ => {
+            let bind_addr = format!("{}:{}", rule.local_host, rule.local_port);
+            let listener = tokio::net::TcpListener::bind(&bind_addr)
+                .await
+                .map_err(|e| format!("绑定本地端口 {bind_addr} 失败: {e}"))?;
+            let target_desc = format!("{} -> {}:{}", bind_addr, rule.remote_host, rule.remote_port);
+            let session = extras::connect_saved_handle(&db_shared, &vault_state, rule.host_id).await?;
+            log_event(&db_shared, "ok", &target_desc, &format!("本地端口转发 (-L) 已启动 ({})", rule.label));
+
+            let remote_host = rule.remote_host.clone();
+            let remote_port = rule.remote_port as u32;
+            let local_host = rule.local_host.clone();
+            let local_port = rule.local_port as u32;
+            let handle = Arc::new(TokioMutex::new(session));
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match listener.accept().await {
+                        Ok((mut tcp, _)) => {
+                            let h = handle.clone();
+                            let rh = remote_host.clone();
+                            let lh = local_host.clone();
+                            let db_c = db_shared.clone();
+                            let td = target_desc.clone();
+                            tokio::spawn(async move {
+                                let ch = {
+                                    let guard = h.lock().await;
+                                    guard.0.channel_open_direct_tcpip(rh, remote_port, lh, local_port).await
+                                };
+                                match ch {
+                                    Ok(channel) => {
+                                        let mut stream = channel.into_stream();
+                                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+                                    }
+                                    Err(e) => {
+                                        log_event(&db_c, "error", &td, &format!("打开转发通道失败: {e}"));
+                                    }
+                                }
+                            });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        }
+    };
     let mut pf_map = pf_store.0.lock().await;
     if pf_map.contains_key(&id) {
         join.abort();

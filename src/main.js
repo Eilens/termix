@@ -3744,11 +3744,18 @@ async function refreshPortForwards() {
     rules.forEach(r => {
       const h = hostMap.get(r.host_id);
       const isRun = runSet.has(r.id);
+      const ftype = r.fwd_type || 'local';
+      const typeLabel = ftype === 'remote' ? '远程 -R' : ftype === 'dynamic' ? 'SOCKS5 -D' : '本地 -L';
+      const ruleText = ftype === 'dynamic'
+        ? `SOCKS5 ${r.local_host}:${r.local_port}`
+        : ftype === 'remote'
+          ? `远程 ${r.remote_host}:${r.remote_port} → 本地 ${r.local_host}:${r.local_port}`
+          : `本地 ${r.local_host}:${r.local_port} → 远程 ${r.remote_host}:${r.remote_port}`;
       const tr = document.createElement('tr');
       tr.innerHTML =
-        `<td>${escapeHtml(r.label)}</td>` +
+        `<td>${escapeHtml(r.label)} <span class="pill" style="margin-left:4px">${typeLabel}</span></td>` +
         `<td class="mono">${escapeHtml(h ? (h.label || h.hostname) : `#${r.host_id}`)}</td>` +
-        `<td class="mono">${escapeHtml(r.local_host)}:${r.local_port} → ${escapeHtml(r.remote_host)}:${r.remote_port}</td>` +
+        `<td class="mono">${escapeHtml(ruleText)}</td>` +
         `<td><span class="pill ${isRun ? 'ok' : ''}">${isRun ? '运行中' : '已停止'}</span></td>` +
         `<td style="display:flex;gap:5px">` +
         `<button class="card-btn act-toggle">${isRun ? '停止' : '启动'}</button>` +
@@ -3780,28 +3787,39 @@ async function openPfModal(rule) {
   if (!allHosts.length) allHosts = await invoke('host_list');
   if (!allHosts.length) { showToast('请先在 Hosts 中添加主机'); return; }
   const opts = allHosts.map(h => `<option value="${h.id}" ${rule?.host_id === h.id ? 'selected' : ''}>${escapeHtml(h.label || h.hostname)} (${escapeHtml(h.username)}@${escapeHtml(h.hostname)})</option>`).join('');
+  const curType = rule?.fwd_type || 'local';
   openSubModal(
-    rule ? '编辑端口转发' : '新建端口转发（Local）',
-    `<label>名称<input id="pf-label" value="${escapeHtml(rule?.label || '')}" placeholder="MySQL 隧道"></label>` +
+    rule ? '编辑端口转发' : '新建端口转发',
+    `<label>名称<input id="pf-label" value="${escapeHtml(rule?.label || '')}" placeholder="MySQL 隧道 / SOCKS5 代理"></label>` +
+    `<label>转发类型<select id="pf-type">` +
+    `<option value="local" ${curType === 'local' ? 'selected' : ''}>本地转发 (-L)：本地端口 → 远程目标</option>` +
+    `<option value="remote" ${curType === 'remote' ? 'selected' : ''}>远程转发 (-R)：远程监听端口 → 本地目标</option>` +
+    `<option value="dynamic" ${curType === 'dynamic' ? 'selected' : ''}>动态转发 (-D)：本地 SOCKS5 代理</option>` +
+    `</select></label>` +
     `<label>通过 SSH 主机<select id="pf-host">${opts}</select></label>` +
-    `<div class="form-grid"><label>本地地址<input id="pf-lh" value="${escapeHtml(rule?.local_host || '127.0.0.1')}"></label>` +
-    `<label>本地端口<input id="pf-lp" type="number" value="${rule?.local_port || 3307}"></label></div>` +
-    `<div class="form-grid"><label>目标地址<input id="pf-rh" value="${escapeHtml(rule?.remote_host || '127.0.0.1')}"></label>` +
-    `<label>目标端口<input id="pf-rp" type="number" value="${rule?.remote_port || 3306}"></label></div>`,
+    `<div class="form-grid"><label id="pf-lh-lbl">本地地址<input id="pf-lh" value="${escapeHtml(rule?.local_host || '127.0.0.1')}"></label>` +
+    `<label id="pf-lp-lbl">本地端口<input id="pf-lp" type="number" value="${rule?.local_port || (curType === 'dynamic' ? 1080 : 3307)}"></label></div>` +
+    `<div class="form-grid" id="pf-remote-row"><label id="pf-rh-lbl">目标地址<input id="pf-rh" value="${escapeHtml(rule?.remote_host || '127.0.0.1')}"></label>` +
+    `<label id="pf-rp-lbl">目标端口<input id="pf-rp" type="number" value="${rule?.remote_port || 3306}"></label></div>` +
+    `<div id="pf-type-hint" style="font-size:11.5px;color:var(--text-muted);margin-top:4px"></div>`,
     '保存',
     async () => {
       const label = $('pf-label').value.trim() || '未命名隧道';
+      const fwd_type = $('pf-type').value || 'local';
       const input = {
         id: rule?.id || null,
         label,
         host_id: parseInt($('pf-host').value, 10),
-        fwd_type: 'local',
+        fwd_type,
         local_host: $('pf-lh').value.trim() || '127.0.0.1',
         local_port: parseInt($('pf-lp').value, 10) || 0,
-        remote_host: $('pf-rh').value.trim() || '127.0.0.1',
-        remote_port: parseInt($('pf-rp').value, 10) || 0,
+        remote_host: fwd_type === 'dynamic' ? '0.0.0.0' : ($('pf-rh').value.trim() || '127.0.0.1'),
+        remote_port: fwd_type === 'dynamic' ? 0 : (parseInt($('pf-rp').value, 10) || 0),
       };
-      if (!input.local_port || !input.remote_port) { showToast('请填写有效端口'); return; }
+      if (!input.local_port || (fwd_type !== 'dynamic' && !input.remote_port)) {
+        showToast('请填写有效端口');
+        return;
+      }
       try {
         await invoke('pf_save', { input });
         closeSubModal();
@@ -3809,6 +3827,25 @@ async function openPfModal(rule) {
       } catch (err) { showToast(`保存失败: ${err}`); }
     }
   );
+  setTimeout(() => {
+    const syncPfTypeUI = () => {
+      const t = $('pf-type')?.value || 'local';
+      const remoteRow = $('pf-remote-row');
+      if (remoteRow) remoteRow.hidden = t === 'dynamic';
+      const hint = $('pf-type-hint');
+      if (hint) {
+        hint.textContent = t === 'dynamic'
+          ? '启动后将在本地开启无认证 SOCKS5 代理，可配置浏览器或工具走 ssh 隧道访问内网。'
+          : t === 'remote'
+            ? '启动后会在远程 SSH 主机监听目标端口并转发到本地服务（公网绑定需远程 sshd 开启 GatewayPorts）。'
+            : '启动后将在本地监听端口，通过 SSH 主机转发到目标地址与端口。';
+      }
+      if (!rule && t === 'dynamic' && $('pf-lp')?.value === '3307') $('pf-lp').value = '1080';
+      if (!rule && t === 'local' && $('pf-lp')?.value === '1080') $('pf-lp').value = '3307';
+    };
+    $('pf-type')?.addEventListener('change', syncPfTypeUI);
+    syncPfTypeUI();
+  }, 20);
 }
 $('btn-new-pf').addEventListener('click', () => openPfModal(null));
 

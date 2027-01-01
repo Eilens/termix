@@ -54,7 +54,7 @@ The server monitor is off by default and requires the server to allow an extra S
 
 Saved host connections, quick connect and its reconnect, SFTP, and local port forwarding all honor the configured jump chain. The server monitor reuses the active terminal connection.
 
-**Local port forwarding.** Create a rule on the **Port Forwarding** page, pick a saved SSH host, enter the local listen address and remote target address, save, and click **Start**. For example, forwarding local `127.0.0.1:3307` to `127.0.0.1:3306` targets the SSH host's own loopback address. The current UI supports local TCP forwarding only; remote and dynamic SOCKS forwarding are not yet available.
+**Port forwarding (`-L` / `-R` / `-D` SOCKS5).** Create a rule on the **Port Forwarding** page, pick a saved SSH host, choose **Local (`-L`)**, **Remote (`-R`)**, or **Dynamic SOCKS5 (`-D`)**, save, and click **Start**. Local forwarding maps a local port to a target reached from the SSH host (e.g. `127.0.0.1:3307` → `127.0.0.1:3306`); remote forwarding listens on the SSH host and relays connections back to your local service (binding non-loopback addresses requires `GatewayPorts` on `sshd`); dynamic forwarding opens a local no-auth SOCKS5 proxy (IPv4, domain, IPv6). All three honor the configured ProxyJump chain.
 
 ## File Transfer
 

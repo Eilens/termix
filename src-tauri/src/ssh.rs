@@ -1,11 +1,14 @@
-use russh::client::{Config, Handle, Msg};
+use russh::client::{ChannelOpenHandle, Config, Handle, Msg};
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::Channel;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub type SharedDb = Arc<Mutex<rusqlite::Connection>>;
+/// 远程端口转发映射：`remote_port -> "local_host:local_port"`。
+pub type RemoteForwardMap = Arc<Mutex<HashMap<u32, String>>>;
 
 /// 连接进度回调：`(stage, level, message)`。
 /// `stage`: `"tcp" | "kex" | "hostkey" | "auth" | "pty" | "done" | "error"`
@@ -33,6 +36,7 @@ pub struct ClientHandler {
     target: String, // 'host:port'
     key_error: Arc<Mutex<Option<String>>>,
     progress: Option<ProgressCb>,
+    remote_forwards: RemoteForwardMap,
 }
 
 impl ClientHandler {
@@ -47,11 +51,30 @@ impl ClientHandler {
         key_error: Arc<Mutex<Option<String>>>,
         progress: Option<ProgressCb>,
     ) -> Self {
+        Self::with_remote_forwards(
+            db,
+            host,
+            port,
+            key_error,
+            progress,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+    }
+
+    pub fn with_remote_forwards(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        key_error: Arc<Mutex<Option<String>>>,
+        progress: Option<ProgressCb>,
+        remote_forwards: RemoteForwardMap,
+    ) -> Self {
         Self {
             db,
             target: format!("{host}:{port}"),
             key_error,
             progress,
+            remote_forwards,
         }
     }
 }
@@ -157,6 +180,36 @@ impl russh::client::Handler for ClientHandler {
             }
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let target = {
+            let map = lock_or_recover(&self.remote_forwards);
+            map.get(&connected_port).cloned()
+        };
+        let Some(local_addr) = target else {
+            let _ = reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        tokio::spawn(async move {
+            if let Ok(mut tcp) = tokio::net::TcpStream::connect(&local_addr).await {
+                let mut stream = channel.into_stream();
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await;
+            }
+        });
+        Ok(())
+    }
 }
 
 /// 前端传入的认证方式（serde 内部标签枚举）。
@@ -240,6 +293,35 @@ impl SshSession {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        Self::connect_over_stream_with_rf(
+            db,
+            stream,
+            host,
+            port,
+            username,
+            auth,
+            progress,
+            t_tcp,
+            Arc::new(Mutex::new(HashMap::new())),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_over_stream_with_rf<S>(
+        db: SharedDb,
+        stream: S,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+        t_tcp: u128,
+        remote_forwards: RemoteForwardMap,
+    ) -> Result<Handle<ClientHandler>, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let t0 = std::time::Instant::now();
         let config = Config {
             inactivity_timeout: Some(Duration::from_secs(600)),
@@ -249,7 +331,14 @@ impl SshSession {
             ..Config::default()
         };
         let key_error = Arc::new(Mutex::new(None));
-        let handler = ClientHandler::with_progress(db.clone(), host, port, key_error.clone(), progress.clone());
+        let handler = ClientHandler::with_remote_forwards(
+            db.clone(),
+            host,
+            port,
+            key_error.clone(),
+            progress.clone(),
+            remote_forwards,
+        );
 
         emit_progress(&progress, "kex", "info", "正在进行 SSH 协议握手与密钥协商…");
         let mut handle = match tokio::time::timeout(
