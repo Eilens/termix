@@ -1,7 +1,8 @@
-use russh::client::{ChannelOpenHandle, Config, Handle, Msg};
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::client::{ChannelOpenHandle, Config, Handle, KeyboardInteractiveAuthResponse, Msg};
+use russh::keys::agent::client::AgentClient;
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::Channel;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -37,6 +38,7 @@ pub struct ClientHandler {
     key_error: Arc<Mutex<Option<String>>>,
     progress: Option<ProgressCb>,
     remote_forwards: RemoteForwardMap,
+    allow_agent_forward: bool,
 }
 
 impl ClientHandler {
@@ -69,14 +71,52 @@ impl ClientHandler {
         progress: Option<ProgressCb>,
         remote_forwards: RemoteForwardMap,
     ) -> Self {
+        Self::with_options(db, host, port, key_error, progress, remote_forwards, false)
+    }
+
+    pub fn with_options(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        key_error: Arc<Mutex<Option<String>>>,
+        progress: Option<ProgressCb>,
+        remote_forwards: RemoteForwardMap,
+        allow_agent_forward: bool,
+    ) -> Self {
         Self {
             db,
             target: format!("{host}:{port}"),
             key_error,
             progress,
             remote_forwards,
+            allow_agent_forward,
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+async fn open_local_agent_stream() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, String> {
+    const PIPE_PATH: &str = r"\\.\pipe\openssh-ssh-agent";
+    const ERROR_PIPE_BUSY: i32 = 231;
+    for _ in 0..20 {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(PIPE_PATH) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(format!("无法打开 OpenSSH Agent 管道 ({PIPE_PATH}): {e}")),
+        }
+    }
+    Err("OpenSSH Agent 管道繁忙，请稍后重试".into())
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn open_local_agent_stream() -> Result<tokio::net::UnixStream, String> {
+    let sock = std::env::var("SSH_AUTH_SOCK")
+        .map_err(|_| "未设置 SSH_AUTH_SOCK 环境变量".to_string())?;
+    tokio::net::UnixStream::connect(&sock)
+        .await
+        .map_err(|e| format!("无法连接 SSH Agent ({sock}): {e}"))
 }
 
 /// 展开路径开头的 `~` / `~/` / `~\` 为当前用户主目录（兼容 macOS/Linux/Windows）。
@@ -210,6 +250,41 @@ impl russh::client::Handler for ClientHandler {
         });
         Ok(())
     }
+
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.allow_agent_forward {
+            let _ = reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        match open_local_agent_stream().await {
+            Ok(mut local_stream) => {
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut ssh_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut local_stream, &mut ssh_stream).await;
+                });
+            }
+            Err(msg) => {
+                emit_progress(
+                    &self.progress,
+                    "auth",
+                    "warn",
+                    &format!("Agent 转发通道被拒绝: {msg}"),
+                );
+                let _ = reply
+                    .reject(russh::ChannelOpenFailure::ConnectFailed)
+                    .await;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// 前端传入的认证方式（serde 内部标签枚举）。
@@ -219,6 +294,8 @@ impl russh::client::Handler for ClientHandler {
 pub enum Auth {
     Password { password: String },
     Key { key_path: String, passphrase: Option<String> },
+    Agent,
+    KeyboardInteractive,
 }
 
 impl std::fmt::Debug for Auth {
@@ -230,6 +307,8 @@ impl std::fmt::Debug for Auth {
                 .field("key_path", key_path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "****"))
                 .finish(),
+            Auth::Agent => f.write_str("Auth::Agent"),
+            Auth::KeyboardInteractive => f.write_str("Auth::KeyboardInteractive"),
         }
     }
 }
@@ -249,7 +328,341 @@ impl Drop for Auth {
         match self {
             Auth::Password { password } => zeroize_string(password),
             Auth::Key { passphrase: Some(p), .. } => zeroize_string(p),
-            Auth::Key { passphrase: None, .. } => {}
+            Auth::Key { passphrase: None, .. } | Auth::Agent | Auth::KeyboardInteractive => {}
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthPromptItem {
+    pub prompt: String,
+    pub echo: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthPromptRequest {
+    pub request_id: String,
+    pub conn_id: String,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<AuthPromptItem>,
+}
+
+/// 交互式/MFA 质询回调：收到服务器 prompts 后返回用户填写的应答（取消或超时返回 `None`）。
+pub type AuthPromptCb = Arc<
+    dyn Fn(
+            String,
+            String,
+            Vec<AuthPromptItem>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<String>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+async fn authenticate_via_keyboard_interactive(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    auth_prompt: &Option<AuthPromptCb>,
+    progress: &Option<ProgressCb>,
+) -> Result<bool, String> {
+    const MAX_KI_ROUNDS: usize = 8;
+    let Some(prompt_cb) = auth_prompt.as_ref() else {
+        return Err("当前连接不支持交互式 / MFA 弹窗认证".into());
+    };
+    emit_progress(
+        progress,
+        "auth",
+        "info",
+        &format!("正在发起交互式 / MFA 认证（用户: {username}）…"),
+    );
+    let mut resp = handle
+        .authenticate_keyboard_interactive_start(username, None)
+        .await
+        .map_err(|e| format!("交互式认证启动失败: {e}"))?;
+
+    for _round in 0..MAX_KI_ROUNDS {
+        match resp {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure {
+                remaining_methods,
+                partial_success,
+            } => {
+                if partial_success {
+                    emit_progress(
+                        progress,
+                        "auth",
+                        "warn",
+                        &format!("部分认证已通过，但仍需后续认证方式: {remaining_methods:?}"),
+                    );
+                }
+                return Ok(false);
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if prompts.is_empty() {
+                    if !instructions.trim().is_empty() {
+                        emit_progress(progress, "auth", "info", instructions.trim());
+                    }
+                    resp = handle
+                        .authenticate_keyboard_interactive_respond(Vec::new())
+                        .await
+                        .map_err(|e| format!("交互式认证应答失败: {e}"))?;
+                    continue;
+                }
+                emit_progress(
+                    progress,
+                    "auth",
+                    "info",
+                    &format!(
+                        "等待用户输入交互式认证信息（{} 项）…",
+                        prompts.len()
+                    ),
+                );
+                let items: Vec<AuthPromptItem> = prompts
+                    .into_iter()
+                    .map(|p| AuthPromptItem {
+                        prompt: p.prompt,
+                        echo: p.echo,
+                    })
+                    .collect();
+                let expected = items.len();
+                let answers = prompt_cb(name, instructions, items)
+                    .await
+                    .ok_or_else(|| "已取消或超时未完成交互式 / MFA 认证".to_string())?;
+                if answers.len() != expected {
+                    return Err("交互式认证应答数量与提示项不匹配".into());
+                }
+                resp = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|e| format!("交互式认证应答失败: {e}"))?;
+            }
+        }
+    }
+    Err("交互式认证轮次超过上限，已中止连接".into())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentKeyInfo {
+    pub fingerprint: String,
+    pub comment: String,
+    pub algorithm: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentStatus {
+    pub available: bool,
+    pub source: String,
+    pub keys: Vec<AgentKeyInfo>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+enum AgentSignerError {
+    SendError,
+    Agent(String),
+}
+
+impl std::fmt::Display for AgentSignerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentSignerError::SendError => f.write_str("SSH 通道已关闭"),
+            AgentSignerError::Agent(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<russh::SendError> for AgentSignerError {
+    fn from(_: russh::SendError) -> Self {
+        AgentSignerError::SendError
+    }
+}
+
+struct AgentSigner<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
+    AgentClient<S>,
+);
+
+impl<S> russh::Signer for AgentSigner<S>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    type Error = AgentSignerError;
+
+    fn auth_sign(
+        &mut self,
+        key: &russh::keys::agent::AgentIdentity,
+        hash_alg: Option<HashAlg>,
+        to_sign: Vec<u8>,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, Self::Error>> + Send {
+        let agent = &mut self.0;
+        let key_clone = key.clone();
+        async move {
+            agent
+                .sign_request(&key_clone, hash_alg, to_sign)
+                .await
+                .map_err(|e| AgentSignerError::Agent(format!("SSH Agent 签名失败: {e}")))
+        }
+    }
+}
+
+pub async fn try_auth_with_agent<S>(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    source: &str,
+    agent: AgentClient<S>,
+    progress: &Option<ProgressCb>,
+) -> Result<(bool, usize), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut signer = AgentSigner(agent);
+    let identities = signer
+        .0
+        .request_identities()
+        .await
+        .map_err(|e| format!("读取 {source} 密钥列表失败: {e}"))?;
+    if identities.is_empty() {
+        return Ok((false, 0));
+    }
+    emit_progress(
+        progress,
+        "auth",
+        "info",
+        &format!("已连接 {source}（{} 把密钥），正在逐一尝试认证…", identities.len()),
+    );
+    for id in &identities {
+        let pk = id.public_key().into_owned();
+        let hash_alg = match pk.algorithm() {
+            russh::keys::Algorithm::Rsa { .. } => Some(HashAlg::Sha512),
+            _ => None,
+        };
+        let fp = pk.fingerprint(HashAlg::Sha256).to_string();
+        match handle
+            .authenticate_publickey_with(username, pk, hash_alg, &mut signer)
+            .await
+        {
+            Ok(res) if res.success() => {
+                emit_progress(progress, "auth", "ok", &format!("{source} 密钥认证通过 ({fp})"));
+                return Ok((true, identities.len()));
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                emit_progress(progress, "auth", "warn", &format!("密钥 {fp} 认证失败: {e}"));
+                continue;
+            }
+        }
+    }
+    Ok((false, identities.len()))
+}
+
+async fn authenticate_via_agent(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+    progress: &Option<ProgressCb>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+            let (ok, count) =
+                try_auth_with_agent(handle, username, "OpenSSH Agent", agent, progress).await?;
+            if ok {
+                return Ok(true);
+            }
+            if count == 0 {
+                return Err("OpenSSH Agent 正在运行，但未加载任何密钥（请先执行 ssh-add）".into());
+            }
+            return Err("OpenSSH Agent 中的密钥均未被服务器接受".into());
+        }
+        if let Ok(agent) = AgentClient::connect_pageant().await {
+            let (ok, count) =
+                try_auth_with_agent(handle, username, "Pageant", agent, progress).await?;
+            if ok {
+                return Ok(true);
+            }
+            if count == 0 {
+                return Err("Pageant 正在运行，但未加载任何密钥".into());
+            }
+            return Err("Pageant 中的密钥均未被服务器接受".into());
+        }
+        Err("未检测到运行中的 SSH Agent（请启动 OpenSSH Authentication Agent 服务、1Password 或 Pageant）".into())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let agent = AgentClient::connect_env()
+            .await
+            .map_err(|e| format!("无法连接 SSH Agent（请检查 SSH_AUTH_SOCK）: {e}"))?;
+        let (ok, count) =
+            try_auth_with_agent(handle, username, "SSH Agent", agent, progress).await?;
+        if ok {
+            return Ok(true);
+        }
+        if count == 0 {
+            return Err("SSH Agent 正在运行，但未加载任何密钥（请先执行 ssh-add）".into());
+        }
+        Err("SSH Agent 中的密钥均未被服务器接受".into())
+    }
+}
+
+pub async fn list_agent_keys<S>(source: &str, mut agent: AgentClient<S>) -> AgentStatus
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    match agent.request_identities().await {
+        Ok(ids) => AgentStatus {
+            available: true,
+            source: source.to_string(),
+            keys: ids
+                .into_iter()
+                .map(|id| {
+                    let pk = id.public_key();
+                    AgentKeyInfo {
+                        fingerprint: pk.fingerprint(HashAlg::Sha256).to_string(),
+                        comment: id.comment().to_string(),
+                        algorithm: pk.algorithm().to_string(),
+                    }
+                })
+                .collect(),
+            error: None,
+        },
+        Err(e) => AgentStatus {
+            available: false,
+            source: source.to_string(),
+            keys: Vec::new(),
+            error: Some(format!("读取密钥列表失败: {e}")),
+        },
+    }
+}
+
+/// 探测本机 SSH Agent 可用状态及已加载公钥指纹（不接触任何私钥）。
+pub async fn probe_ssh_agent() -> AgentStatus {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(agent) = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await {
+            return list_agent_keys("OpenSSH Agent", agent).await;
+        }
+        if let Ok(agent) = AgentClient::connect_pageant().await {
+            return list_agent_keys("Pageant", agent).await;
+        }
+        AgentStatus {
+            available: false,
+            source: String::new(),
+            keys: Vec::new(),
+            error: Some("未检测到运行中的 SSH Agent（OpenSSH Agent / 1Password / Pageant）".into()),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match AgentClient::connect_env().await {
+            Ok(agent) => list_agent_keys("SSH Agent", agent).await,
+            Err(e) => AgentStatus {
+                available: false,
+                source: String::new(),
+                keys: Vec::new(),
+                error: Some(format!("未检测到 SSH Agent: {e}")),
+            },
         }
     }
 }
@@ -293,7 +706,7 @@ impl SshSession {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        Self::connect_over_stream_with_rf(
+        Self::connect_over_stream_with_options(
             db,
             stream,
             host,
@@ -303,6 +716,7 @@ impl SshSession {
             progress,
             t_tcp,
             Arc::new(Mutex::new(HashMap::new())),
+            false,
         )
         .await
     }
@@ -322,6 +736,70 @@ impl SshSession {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
+        Self::connect_over_stream_with_options(
+            db,
+            stream,
+            host,
+            port,
+            username,
+            auth,
+            progress,
+            t_tcp,
+            remote_forwards,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_over_stream_with_options<S>(
+        db: SharedDb,
+        stream: S,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+        t_tcp: u128,
+        remote_forwards: RemoteForwardMap,
+        allow_agent_forward: bool,
+    ) -> Result<Handle<ClientHandler>, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_over_stream_with_all(
+            db,
+            stream,
+            host,
+            port,
+            username,
+            auth,
+            progress,
+            t_tcp,
+            remote_forwards,
+            allow_agent_forward,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_over_stream_with_all<S>(
+        db: SharedDb,
+        stream: S,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+        t_tcp: u128,
+        remote_forwards: RemoteForwardMap,
+        allow_agent_forward: bool,
+        auth_prompt: Option<AuthPromptCb>,
+    ) -> Result<Handle<ClientHandler>, String>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let t0 = std::time::Instant::now();
         let config = Config {
             inactivity_timeout: Some(Duration::from_secs(600)),
@@ -331,13 +809,14 @@ impl SshSession {
             ..Config::default()
         };
         let key_error = Arc::new(Mutex::new(None));
-        let handler = ClientHandler::with_remote_forwards(
+        let handler = ClientHandler::with_options(
             db.clone(),
             host,
             port,
             key_error.clone(),
             progress.clone(),
             remote_forwards,
+            allow_agent_forward,
         );
 
         emit_progress(&progress, "kex", "info", "正在进行 SSH 协议握手与密钥协商…");
@@ -359,10 +838,14 @@ impl SshSession {
         let t_kex = t0.elapsed().as_millis();
         emit_progress(&progress, "kex", "ok", &format!("SSH 握手完成 ({t_kex}ms)"));
 
-        let auth_result = match auth {
+        let auth_ok = match auth {
             Auth::Password { password } => {
                 emit_progress(&progress, "auth", "info", &format!("正在使用密码认证（用户: {username}）…"));
-                handle.authenticate_password(username, password).await
+                handle
+                    .authenticate_password(username, password)
+                    .await
+                    .map_err(|e| format!("认证过程失败: {e}"))?
+                    .success()
             }
             Auth::Key { key_path, passphrase } => {
                 let resolved_path = expand_tilde(key_path);
@@ -391,12 +874,20 @@ impl SshSession {
                     Arc::new(key),
                     Some(russh::keys::HashAlg::Sha256),
                 );
-                handle.authenticate_publickey(username, key).await
+                handle
+                    .authenticate_publickey(username, key)
+                    .await
+                    .map_err(|e| format!("认证过程失败: {e}"))?
+                    .success()
             }
-        }
-        .map_err(|e| format!("认证过程失败: {e}"))?;
+            Auth::Agent => authenticate_via_agent(&mut handle, username, &progress).await?,
+            Auth::KeyboardInteractive => {
+                authenticate_via_keyboard_interactive(&mut handle, username, &auth_prompt, &progress)
+                    .await?
+            }
+        };
 
-        if !auth_result.success() {
+        if !auth_ok {
             return Err("认证被服务器拒绝（用户名或凭据错误）".to_string());
         }
         let t_auth = t0.elapsed().as_millis().saturating_sub(t_kex);
@@ -423,6 +914,34 @@ impl SshSession {
         auth: &Auth,
         progress: Option<ProgressCb>,
     ) -> Result<Handle<ClientHandler>, String> {
+        Self::connect_raw_with_options(db, host, port, username, auth, progress, false).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_raw_with_options(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+        allow_agent_forward: bool,
+    ) -> Result<Handle<ClientHandler>, String> {
+        Self::connect_raw_with_all(db, host, port, username, auth, progress, allow_agent_forward, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_raw_with_all(
+        db: SharedDb,
+        host: &str,
+        port: u16,
+        username: &str,
+        auth: &Auth,
+        progress: Option<ProgressCb>,
+        allow_agent_forward: bool,
+        auth_prompt: Option<AuthPromptCb>,
+    ) -> Result<Handle<ClientHandler>, String> {
         let t0 = std::time::Instant::now();
         // 显式使用 TCP_NODELAY + 10s 连接超时，避免 IPv6/Nagle/死地址拖慢握手
         let addr = format!("{host}:{port}");
@@ -442,13 +961,35 @@ impl SshSession {
         let t_tcp = t0.elapsed().as_millis();
         emit_progress(&progress, "tcp", "ok", &format!("TCP 已连接 {peer} ({t_tcp}ms)"));
 
-        Self::connect_over_stream(db, stream, host, port, username, auth, progress, t_tcp).await
+        Self::connect_over_stream_with_all(
+            db,
+            stream,
+            host,
+            port,
+            username,
+            auth,
+            progress,
+            t_tcp,
+            Arc::new(Mutex::new(HashMap::new())),
+            allow_agent_forward,
+            auth_prompt,
+        )
+        .await
     }
 
     /// 在已认证的 SSH Handle 上打开交互式 PTY shell。
     pub async fn open_pty_on_handle(
         handle: Handle<ClientHandler>,
         progress: Option<ProgressCb>,
+    ) -> Result<Self, String> {
+        Self::open_pty_on_handle_with_agent(handle, progress, false).await
+    }
+
+    /// 在已认证的 SSH Handle 上打开交互式 PTY shell，按需请求 Agent 转发（`-A`）。
+    pub async fn open_pty_on_handle_with_agent(
+        handle: Handle<ClientHandler>,
+        progress: Option<ProgressCb>,
+        forward_agent: bool,
     ) -> Result<Self, String> {
         emit_progress(&progress, "pty", "info", "正在打开 SSH 会话通道…");
         let channel = handle
@@ -460,6 +1001,13 @@ impl SshSession {
             .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
             .await
             .map_err(|e| format!("请求 PTY 失败: {e}"))?;
+        if forward_agent {
+            emit_progress(&progress, "pty", "info", "正在请求 SSH Agent 转发 (-A) …");
+            match channel.agent_forward(true).await {
+                Ok(()) => emit_progress(&progress, "pty", "ok", "已启用 SSH Agent 转发 (-A)"),
+                Err(e) => emit_progress(&progress, "pty", "warn", &format!("Agent 转发请求失败: {e}")),
+            }
+        }
         emit_progress(&progress, "pty", "info", "正在启动交互式 shell …");
         channel
             .request_shell(true)
@@ -543,5 +1091,37 @@ mod tests {
         let kdbg = format!("{k:?}");
         assert!(!kdbg.contains("key_pass_99"));
         assert!(kdbg.contains("****"));
+
+        let agent = Auth::Agent;
+        assert_eq!(format!("{agent:?}"), "Auth::Agent");
+        let ki = Auth::KeyboardInteractive;
+        assert_eq!(format!("{ki:?}"), "Auth::KeyboardInteractive");
+    }
+
+    #[test]
+    fn auth_agent_serde_roundtrip() {
+        let parsed: Auth = serde_json::from_str(r#"{"type":"agent"}"#).expect("deserialize agent");
+        assert!(matches!(parsed, Auth::Agent));
+        let ki: Auth = serde_json::from_str(r#"{"type":"keyboard_interactive"}"#)
+            .expect("deserialize keyboard_interactive");
+        assert!(matches!(ki, Auth::KeyboardInteractive));
+    }
+
+    #[test]
+    fn agent_forward_defaults_to_disabled() {
+        let db = Arc::new(Mutex::new(crate::db::init(std::path::Path::new(":memory:")).unwrap()));
+        let key_err = Arc::new(Mutex::new(None));
+        let default_h = ClientHandler::new(db.clone(), "127.0.0.1", 22, key_err.clone());
+        assert!(!default_h.allow_agent_forward);
+        let enabled_h = ClientHandler::with_options(
+            db,
+            "127.0.0.1",
+            22,
+            key_err,
+            None,
+            Arc::new(Mutex::new(HashMap::new())),
+            true,
+        );
+        assert!(enabled_h.allow_agent_forward);
     }
 }

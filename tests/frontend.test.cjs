@@ -881,4 +881,74 @@ test('CSV export/import handles Excel BOM, quotes, formula neutralization, and m
   assert.equal(parsed[0].tag, '生产');
   assert.equal(parsed[1].auth_type, 'password');
   assert.deepEqual(JSON.parse(JSON.stringify(ctx.parseHostsCsv('foo,bar\n1,2'))), []);
+
+  const agentParsed = JSON.parse(JSON.stringify(ctx.parseHostsCsv(
+    'label,group,hostname,port,username,auth_type,key_path,forward_agent\nAgentBox,Prod,10.0.0.9,22,ops,agent,~/.ssh/ignored,1'
+  )));
+  assert.equal(agentParsed.length, 1);
+  assert.equal(agentParsed[0].auth_type, 'agent');
+  assert.equal(agentParsed[0].key_path, null);
+  assert.equal(agentParsed[0].forward_agent, true);
+});
+
+test('syncAuthRows toggles agent status row and probes ssh_agent_status', async () => {
+  const { $, ctx, pending } = fixture();
+  ctx.syncAuthRows('agent');
+  assert.equal($('f-password-row').hidden, true);
+  assert.equal($('f-key-row').hidden, true);
+  assert.equal($('f-agent-row').hidden, false);
+  assert.equal(pending[0].cmd, 'ssh_agent_status');
+  pending[0].resolve({
+    available: true,
+    source: 'OpenSSH Agent',
+    keys: [{ algorithm: 'ssh-ed25519', comment: 'work@laptop', fingerprint: 'SHA256:abc' }],
+    error: null,
+  });
+  await new Promise(r => setImmediate(r));
+  assert.match($('f-agent-status').textContent, /OpenSSH Agent/);
+  assert.match($('f-agent-status').textContent, /work@laptop/);
+
+  ctx.syncAuthRows('keyboard_interactive');
+  assert.equal($('f-password-row').hidden, true);
+  assert.equal($('f-key-row').hidden, true);
+  assert.equal($('f-agent-row').hidden, true);
+  assert.equal($('f-ki-row').hidden, false);
+
+  ctx.syncAuthRows('password');
+  assert.equal($('f-password-row').hidden, false);
+  assert.equal($('f-key-row').hidden, true);
+  assert.equal($('f-agent-row').hidden, true);
+  assert.equal($('f-ki-row').hidden, true);
+});
+
+test('handleAuthPromptEvent queues challenges, submits answers, and cancels cleanly', async () => {
+  const { $, ctx, pending, run } = fixture();
+  ctx.handleAuthPromptEvent({
+    request_id: 'ap-1',
+    conn_id: 'c1',
+    name: '2FA Verification',
+    instructions: 'Enter OTP code',
+    prompts: [{ prompt: 'Verification code: ', echo: false }],
+  });
+  ctx.handleAuthPromptEvent({
+    request_id: 'ap-2',
+    conn_id: 'c1',
+    name: 'Second Factor',
+    instructions: '',
+    prompts: [{ prompt: 'PIN: ', echo: true }],
+  });
+  assert.equal($('sub-modal-overlay').hidden, false);
+  assert.equal($('sub-modal-title').textContent, '2FA Verification');
+  $('ki-ans-0').value = '123456';
+  await run('subModalOnOk()');
+  assert.equal(pending[0].cmd, 'ssh_auth_prompt_respond');
+  assert.equal(pending[0].args.requestId, 'ap-1');
+  assert.deepEqual(Array.from(pending[0].args.responses), ['123456']);
+
+  // Second prompt should auto-open and cancel sends responses: null
+  assert.equal($('sub-modal-title').textContent, 'Second Factor');
+  ctx.closeSubModal();
+  assert.equal(pending[1].cmd, 'ssh_auth_prompt_respond');
+  assert.equal(pending[1].args.requestId, 'ap-2');
+  assert.equal(pending[1].args.responses, null);
 });

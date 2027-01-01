@@ -952,6 +952,10 @@ body {
 .auth-toggle { display: flex; gap: 16px; margin-bottom: 10px; }
 .auth-radio { display: flex !important; flex-direction: row !important; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); cursor: pointer; }
 .auth-radio input { accent-color: var(--accent); }
+.agent-forward-row { margin: 8px 0 10px; }
+.agent-forward-label { display: flex !important; flex-direction: row !important; align-items: center; gap: 8px; font-size: 12px !important; color: var(--text) !important; cursor: pointer; margin: 0 !important; }
+.agent-forward-label input { width: auto; margin: 0; accent-color: var(--accent); }
+.agent-forward-hint { font-size: 11px; color: #fbbf24; margin-top: 4px; line-height: 1.4; }
 
 .modal-actions { display: flex; gap: 8px; margin-top: 14px; align-items: center; }
 .btn-primary {

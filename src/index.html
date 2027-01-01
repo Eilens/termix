@@ -835,6 +835,8 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
     <div class="auth-toggle">
       <label class="auth-radio"><input type="radio" name="f-auth" value="password" checked>密码</label>
       <label class="auth-radio"><input type="radio" name="f-auth" value="key">私钥</label>
+      <label class="auth-radio"><input type="radio" name="f-auth" value="agent">SSH Agent</label>
+      <label class="auth-radio"><input type="radio" name="f-auth" value="keyboard_interactive">交互 / MFA</label>
     </div>
     <div id="f-password-row">
       <label>密码<input id="f-password" type="password" placeholder="密码（凭据存本地 SQLite）"></label>
@@ -842,8 +844,21 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
     <div id="f-key-row" hidden>
       <label>私钥路径<input id="f-keypath" type="text" placeholder="C:\Users\you\.ssh\id_ed25519"></label>
     </div>
+    <div id="f-agent-row" hidden>
+      <div id="f-agent-status" style="font-size:12px;color:var(--text-muted);padding:8px 10px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border-strong);margin-bottom:8px">正在探测本机 SSH Agent…</div>
+    </div>
+    <div id="f-ki-row" hidden>
+      <div style="font-size:12px;color:var(--text-muted);padding:8px 10px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border-strong);margin-bottom:8px">连接时将按服务器提示弹窗输入密码、OTP 验证码或硬件令牌确认（支持多轮挑战，应答不落盘）。</div>
+    </div>
     <div>
       <label>跳板机（可选 ProxyJump）<select id="f-jump-host"><option value="">直连（不使用跳板机）</option></select></label>
+    </div>
+    <div class="agent-forward-row">
+      <label class="agent-forward-label">
+        <input id="f-forward-agent" type="checkbox">
+        <span>启用 SSH Agent 转发（<code>-A</code>）</span>
+      </label>
+      <div class="agent-forward-hint">仅在完全信任的主机上开启：远端 root 可在会话期间借用 Agent 签名（无法导出私钥）。Windows 需 OpenSSH Agent / 1Password 管道，macOS/Linux 需 <code>SSH_AUTH_SOCK</code>。</div>
     </div>
     <div class="modal-actions">
       <button id="modal-connect" class="btn-primary">连接</button>

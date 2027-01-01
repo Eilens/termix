@@ -20,6 +20,8 @@ pub struct HostRecord {
     pub key_path: Option<String>,
     /// 可选跳板机 ID（ProxyJump 链式连接）。
     pub jump_host_id: Option<i64>,
+    /// 是否启用 SSH Agent 转发（`-A`，仅建议在完全信任的主机上开启）。
+    pub forward_agent: bool,
     /// 最近一次连接成功的时间戳（秒）；None = 从未连过
     pub last_connected_at: Option<i64>,
 }
@@ -39,6 +41,8 @@ pub struct HostInput {
     pub key_path: Option<String>,
     #[serde(default)]
     pub jump_host_id: Option<i64>,
+    #[serde(default)]
+    pub forward_agent: bool,
     /// None = 不修改已存凭据；Some("") = 清除；Some(非空) = 写入。
     #[serde(default)]
     pub secret: Option<String>,
@@ -72,6 +76,7 @@ pub fn init(path: &std::path::Path) -> Result<Connection, String> {
     // 迁移：老库补列（列已存在时报错，忽略）
     let _ = conn.execute("ALTER TABLE hosts ADD COLUMN last_connected_at INTEGER", []);
     let _ = conn.execute("ALTER TABLE hosts ADD COLUMN jump_host_id INTEGER", []);
+    let _ = conn.execute("ALTER TABLE hosts ADD COLUMN forward_agent INTEGER NOT NULL DEFAULT 0", []);
     // 凭据表（替代 keyring，个人工具本地存储）
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS secrets (
@@ -166,10 +171,11 @@ fn row_to_host(row: &rusqlite::Row<'_>) -> rusqlite::Result<HostRecord> {
         key_path: row.get(7)?,
         last_connected_at: row.get(8)?,
         jump_host_id: row.get(9)?,
+        forward_agent: row.get::<_, i64>(10)? != 0,
     })
 }
 
-const HOST_COLS: &str = "id, label, group_name, hostname, port, username, auth_type, key_path, last_connected_at, jump_host_id";
+const HOST_COLS: &str = "id, label, group_name, hostname, port, username, auth_type, key_path, last_connected_at, jump_host_id, forward_agent";
 
 pub fn list_hosts(conn: &Connection) -> Result<Vec<HostRecord>, String> {
     let mut stmt = conn
@@ -231,10 +237,11 @@ pub fn save_host(conn: &Connection, input: &HostInput) -> Result<i64, String> {
     let id = match input.id {
         Some(id) => {
             conn.execute(
-                "UPDATE hosts SET label=?1, group_name=?2, hostname=?3, port=?4, username=?5, auth_type=?6, key_path=?7, jump_host_id=?8, updated_at=?9 WHERE id=?10",
+                "UPDATE hosts SET label=?1, group_name=?2, hostname=?3, port=?4, username=?5, auth_type=?6, key_path=?7, jump_host_id=?8, forward_agent=?9, updated_at=?10 WHERE id=?11",
                 params![
                     input.label, input.group_name, input.hostname, input.port,
-                    input.username, input.auth_type, input.key_path, input.jump_host_id, now, id
+                    input.username, input.auth_type, input.key_path, input.jump_host_id,
+                    if input.forward_agent { 1i64 } else { 0i64 }, now, id
                 ],
             )
             .map_err(|e| format!("更新主机失败: {e}"))?;
@@ -242,10 +249,11 @@ pub fn save_host(conn: &Connection, input: &HostInput) -> Result<i64, String> {
         }
         None => {
             conn.execute(
-                "INSERT INTO hosts (label, group_name, hostname, port, username, auth_type, key_path, jump_host_id, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+                "INSERT INTO hosts (label, group_name, hostname, port, username, auth_type, key_path, jump_host_id, forward_agent, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
                 params![
                     input.label, input.group_name, input.hostname, input.port,
-                    input.username, input.auth_type, input.key_path, input.jump_host_id, now
+                    input.username, input.auth_type, input.key_path, input.jump_host_id,
+                    if input.forward_agent { 1i64 } else { 0i64 }, now
                 ],
             )
             .map_err(|e| format!("新增主机失败: {e}"))?;
@@ -326,6 +334,7 @@ pub fn duplicate_host(conn: &Connection, id: i64) -> Result<i64, String> {
         auth_type: h.auth_type,
         key_path: h.key_path,
         jump_host_id: h.jump_host_id,
+        forward_agent: h.forward_agent,
         secret: None,
     };
     let new_id = save_host(conn, &input)?;

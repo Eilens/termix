@@ -10,7 +10,7 @@ Termix is a desktop SSH client for Windows, macOS, and Linux. Manage hosts, work
 
 ## Quick Start
 
-1. On the **Hosts** page, click **New host**, enter the address, port, and username, and choose password or local private key authentication. Port defaults to `22` and username defaults to `root`.
+1. On the **Hosts** page, click **New host**, enter the address, port, and username, and choose password, local private key, **SSH Agent** (Windows OpenSSH Agent / 1Password / Pageant and macOS/Linux `$SSH_AUTH_SOCK`), or **Keyboard-Interactive / MFA** authentication (multi-round OTP/token prompt dialog; answers are never stored). Optionally enable **SSH Agent Forwarding (`-A`)** per host (disabled by default; only enable on trusted hosts; uses Windows OpenSSH Agent named pipe or `$SSH_AUTH_SOCK`). Port defaults to `22` and username defaults to `root`.
 2. Click **Save** to add the host entry, then connect from the host list. You can also click **Connect** directly, or enter `user@hostname:port` in the search bar to quick connect.
 3. Once connected, use **Find**, **Export**, **Clear**, and other tools in the terminal toolbar. To transfer files, switch to **SFTP** and select a saved host.
 4. For a local shell, click **Terminal** on the **Hosts** page. Defaults are PowerShell on Windows, zsh on macOS, and bash on Linux. You can change the shell in **Settings**.

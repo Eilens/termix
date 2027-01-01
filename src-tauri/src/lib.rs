@@ -183,6 +183,7 @@ async fn connect_core(
     auth: Auth,
     host_id: Option<i64>,
     jump_host_id: Option<i64>,
+    forward_agent: bool,
     conn_id: Option<String>,
 ) -> Result<String, String> {
     let target_label = format!("{username}@{host}:{port}");
@@ -197,7 +198,42 @@ async fn connect_core(
     if let Some(hid) = host_id {
         visited.insert(hid);
     }
-    let (handle, keepers) = match extras::connect_handle_with_jump(
+    let prompt_store = app.state::<AuthPromptStore>().inner().clone();
+    let auth_prompt: Option<ssh::AuthPromptCb> = conn_id.clone().map(|cid| {
+        let app_c = app.clone();
+        Arc::new(move |name: String, instructions: String, prompts: Vec<ssh::AuthPromptItem>| {
+            let app_cc = app_c.clone();
+            let store = prompt_store.clone();
+            let cid_c = cid.clone();
+            Box::pin(async move {
+                let req_id = format!("ap-{}", AUTH_PROMPT_SEQ.fetch_add(1, Ordering::SeqCst));
+                let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<String>>>();
+                store.0.lock().await.insert(req_id.clone(), tx);
+                let payload = ssh::AuthPromptRequest {
+                    request_id: req_id.clone(),
+                    conn_id: cid_c,
+                    name,
+                    instructions,
+                    prompts,
+                };
+                if app_cc.emit("ssh-auth-prompt", payload).is_err() {
+                    store.0.lock().await.remove(&req_id);
+                    return None;
+                }
+                match tokio::time::timeout(std::time::Duration::from_secs(120), rx).await {
+                    Ok(Ok(ans)) => ans,
+                    _ => {
+                        store.0.lock().await.remove(&req_id);
+                        None
+                    }
+                }
+            })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<Vec<String>>> + Send>,
+                >
+        }) as ssh::AuthPromptCb
+    });
+    let (handle, keepers) = match extras::connect_handle_with_jump_all(
         db.clone(),
         vault_state,
         &host,
@@ -208,6 +244,8 @@ async fn connect_core(
         progress.clone(),
         &mut visited,
         0,
+        forward_agent,
+        auth_prompt,
     )
     .await
     {
@@ -218,7 +256,7 @@ async fn connect_core(
             return Err(e);
         }
     };
-    let session = match SshSession::open_pty_on_handle(handle, progress).await {
+    let session = match SshSession::open_pty_on_handle_with_agent(handle, progress, forward_agent).await {
         Ok(s) => s,
         Err(e) => {
             drop(keepers);
@@ -338,6 +376,7 @@ async fn ssh_connect(
     username: String,
     auth: Auth,
     jump_host_id: Option<i64>,
+    forward_agent: Option<bool>,
     conn_id: Option<String>,
     app: AppHandle,
     session_state: State<'_, SessionStore>,
@@ -354,6 +393,7 @@ async fn ssh_connect(
         db::find_host(&conn, &host, port, &username, jump_host_id)
     }?;
 
+    let forward_agent = forward_agent.unwrap_or(false);
     let session_id = connect_core(
         app,
         session_state,
@@ -367,6 +407,7 @@ async fn ssh_connect(
         auth.clone(),
         existing_id,
         jump_host_id,
+        forward_agent,
         conn_id,
     )
     .await?;
@@ -382,6 +423,8 @@ async fn ssh_connect(
             Auth::Key { key_path, .. } => {
                 ("key".to_string(), Some(key_path.clone()), None)
             }
+            Auth::Agent => ("agent".to_string(), None, None),
+            Auth::KeyboardInteractive => ("keyboard_interactive".to_string(), None, None),
         };
         let input = db::HostInput {
             id: None,
@@ -393,6 +436,7 @@ async fn ssh_connect(
             auth_type,
             key_path,
             jump_host_id,
+            forward_agent,
             secret,
         };
         if let Ok(conn) = db_state.0.lock() {
@@ -490,6 +534,7 @@ async fn bastion_connect_pending(
         auth,
         None,
         None,
+        false,
         conn_id,
     )
     .await
@@ -522,6 +567,7 @@ async fn ssh_connect_saved(
         auth,
         Some(host_id),
         record.jump_host_id,
+        record.forward_agent,
         conn_id,
     )
     .await
@@ -1051,6 +1097,30 @@ fn save_terminal_log(filename: String, content: String) -> Result<String, String
     let path = zmodem::unique_download_path(&dir, &filename);
     std::fs::write(&path, content.as_bytes()).map_err(|e| format!("保存日志失败: {e}"))?;
     Ok(path.to_string_lossy().to_string())
+}
+
+static AUTH_PROMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Default)]
+struct AuthPromptStore(
+    Arc<TokioMutex<HashMap<String, tokio::sync::oneshot::Sender<Option<Vec<String>>>>>>,
+);
+
+#[tauri::command]
+async fn ssh_auth_prompt_respond(
+    request_id: String,
+    responses: Option<Vec<String>>,
+    prompt_state: State<'_, AuthPromptStore>,
+) -> Result<(), String> {
+    if let Some(tx) = prompt_state.0.lock().await.remove(&request_id) {
+        let _ = tx.send(responses);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn ssh_agent_status() -> Result<ssh::AgentStatus, String> {
+    Ok(ssh::probe_ssh_agent().await)
 }
 
 /// 查询当前运行平台信息，供前端自适应默认 Shell、快捷键与占位符。
@@ -2561,8 +2631,11 @@ pub fn run() {
         .manage(PfStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(ZmodemUploadStore(Arc::new(TokioMutex::new(HashMap::new()))))
         .manage(SftpCancelStore(Arc::new(TokioMutex::new(HashMap::new()))))
+        .manage(AuthPromptStore::default())
         .invoke_handler(tauri::generate_handler![
             platform_info,
+            ssh_agent_status,
+            ssh_auth_prompt_respond,
             ssh_config_preview,
             save_terminal_log,
             sftp_list,

@@ -42,6 +42,8 @@ pub fn load_host_auth(
         None => None,
     };
     let auth = match record.auth_type.as_str() {
+        "agent" => Auth::Agent,
+        "keyboard_interactive" => Auth::KeyboardInteractive,
         "key" => {
             let key_path = record
                 .key_path
@@ -62,6 +64,7 @@ pub fn load_host_auth(
 }
 
 /// 递归建立 SSH Handle（若指定了 `jump_host_id`，自动通过 `direct-tcpip` 隧道串联）。
+#[allow(clippy::too_many_arguments)]
 pub fn connect_handle_with_jump<'a>(
     db: SharedDb,
     vault_state: &'a vault::VaultState,
@@ -80,10 +83,93 @@ pub fn connect_handle_with_jump<'a>(
             + 'a,
     >,
 > {
+    connect_handle_with_jump_options(
+        db,
+        vault_state,
+        host,
+        port,
+        username,
+        auth,
+        jump_host_id,
+        progress,
+        visited,
+        depth,
+        false,
+    )
+}
+
+/// 同 `connect_handle_with_jump`，仅在目标主机一跳按需开启 `allow_agent_forward`。
+#[allow(clippy::too_many_arguments)]
+pub fn connect_handle_with_jump_options<'a>(
+    db: SharedDb,
+    vault_state: &'a vault::VaultState,
+    host: &'a str,
+    port: u16,
+    username: &'a str,
+    auth: &'a Auth,
+    jump_host_id: Option<i64>,
+    progress: Option<ProgressCb>,
+    visited: &'a mut HashSet<i64>,
+    depth: usize,
+    allow_agent_forward: bool,
+) -> Pin<
+    Box<
+        dyn Future<Output = Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String>>
+            + Send
+            + 'a,
+    >,
+> {
+    connect_handle_with_jump_all(
+        db,
+        vault_state,
+        host,
+        port,
+        username,
+        auth,
+        jump_host_id,
+        progress,
+        visited,
+        depth,
+        allow_agent_forward,
+        None,
+    )
+}
+
+/// 同 `connect_handle_with_jump_options`，支持在目标及跳板机链上传递 `auth_prompt`（MFA 质询）。
+#[allow(clippy::too_many_arguments)]
+pub fn connect_handle_with_jump_all<'a>(
+    db: SharedDb,
+    vault_state: &'a vault::VaultState,
+    host: &'a str,
+    port: u16,
+    username: &'a str,
+    auth: &'a Auth,
+    jump_host_id: Option<i64>,
+    progress: Option<ProgressCb>,
+    visited: &'a mut HashSet<i64>,
+    depth: usize,
+    allow_agent_forward: bool,
+    auth_prompt: Option<crate::ssh::AuthPromptCb>,
+) -> Pin<
+    Box<
+        dyn Future<Output = Result<(Handle<ClientHandler>, Vec<Handle<ClientHandler>>), String>>
+            + Send
+            + 'a,
+    >,
+> {
     Box::pin(async move {
         let Some(jid) = jump_host_id else {
-            let h = SshSession::connect_raw_with_progress(db, host, port, username, auth, progress)
-                .await?;
+            let h = SshSession::connect_raw_with_all(
+                db,
+                host,
+                port,
+                username,
+                auth,
+                progress,
+                allow_agent_forward,
+                auth_prompt,
+            )
+            .await?;
             return Ok((h, Vec::new()));
         };
         if depth >= MAX_JUMP_DEPTH {
@@ -109,7 +195,7 @@ pub fn connect_handle_with_jump<'a>(
             );
         }
 
-        let (jump_handle, mut keepers) = connect_handle_with_jump(
+        let (jump_handle, mut keepers) = connect_handle_with_jump_all(
             db.clone(),
             vault_state,
             &jrec.hostname,
@@ -120,6 +206,8 @@ pub fn connect_handle_with_jump<'a>(
             progress.clone(),
             visited,
             depth + 1,
+            false,
+            auth_prompt.clone(),
         )
         .await?;
 
@@ -139,9 +227,20 @@ pub fn connect_handle_with_jump<'a>(
             cb("tcp", "ok", &format!("跳板机隧道已建立 → {host}:{port}"));
         }
 
-        let target_handle =
-            SshSession::connect_over_stream(db, stream, host, port, username, auth, progress, 0)
-                .await?;
+        let target_handle = SshSession::connect_over_stream_with_all(
+            db,
+            stream,
+            host,
+            port,
+            username,
+            auth,
+            progress,
+            0,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            allow_agent_forward,
+            auth_prompt,
+        )
+        .await?;
         keepers.push(jump_handle);
         Ok((target_handle, keepers))
     })
@@ -1019,6 +1118,8 @@ pub struct BackupHost {
     pub auth_type: String,
     pub key_path: Option<String>,
     #[serde(default)]
+    pub forward_agent: bool,
+    #[serde(default)]
     pub secret: Option<String>,
 }
 
@@ -1074,6 +1175,7 @@ pub fn build_backup_json(
             username: h.username,
             auth_type: h.auth_type,
             key_path: h.key_path,
+            forward_agent: h.forward_agent,
             secret,
         });
     }
@@ -1191,13 +1293,15 @@ pub fn import_backup_json(
                 hostname: h.hostname,
                 port,
                 username,
-                auth_type: if h.auth_type == "key" {
-                    "key".into()
-                } else {
-                    "password".into()
+                auth_type: match h.auth_type.as_str() {
+                    "key" => "key".into(),
+                    "agent" => "agent".into(),
+                    "keyboard_interactive" => "keyboard_interactive".into(),
+                    _ => "password".into(),
                 },
                 key_path: h.key_path,
                 jump_host_id,
+                forward_agent: h.forward_agent,
                 secret: None,
             };
             let new_id = db::save_host(&tx, &input)?;
@@ -1329,6 +1433,7 @@ mod tests {
             auth_type: "password".into(),
             key_path: None,
             jump_host_id: None,
+            forward_agent: false,
             secret: None,
         };
         let gateway = db::save_host(&source, &input).unwrap();
@@ -1497,6 +1602,7 @@ mod tests {
                 auth_type: "password".into(),
                 key_path: None,
                 jump_host_id: None,
+                forward_agent: false,
                 secret: None,
             },
         )

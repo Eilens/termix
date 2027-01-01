@@ -10,7 +10,7 @@ Termix 是适用于 Windows、macOS 和 Linux 的桌面 SSH 客户端。你可�
 
 ## 快速上手
 
-1. 在「主机」页点击「新建主机」，填写地址、端口和用户名，选择密码或本地私钥。端口默认为 `22`，用户名留空时使用 `root`。
+1. 在「主机」页点击「新建主机」，填写地址、端口和用户名，选择密码、本地私钥、**SSH Agent**（支持 Windows OpenSSH Agent / 1Password / Pageant 及 macOS/Linux `$SSH_AUTH_SOCK`）或 **交互 / MFA** 认证（支持多轮 OTP / 硬件令牌质询弹窗，应答不落盘）。可按主机单独勾选 **SSH Agent 转发（`-A`）**（默认关闭，仅建议在完全信任的主机上开启；Windows 使用 OpenSSH Agent 管道，macOS/Linux 使用 `$SSH_AUTH_SOCK`）。端口默认为 `22`，用户名留空时使用 `root`。
 2. 点击「保存」建立主机条目，再从主机簿连接。也可以直接点击「连接」，或在搜索栏输入 `user@hostname:port` 快速连接。
 3. 连接后，在终端底部使用「查找」「导出」「清屏」等工具。要传文件，切换到「SFTP」并选择已保存的主机。
 4. 要使用本机命令行，点击主机页的「终端」。Windows 默认使用 PowerShell，macOS 默认使用 zsh，Linux 默认使用 bash。可在设置中切换 Shell。

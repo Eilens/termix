@@ -1,4 +1,4 @@
-//! 集成测试：在本地起 russh 测试服务器，验证 M2 核心链路。
+﻿//! 集成测试：在本地起 russh 测试服务器，验证 M2 核心链路。
 //!
 //! 1. 密码认证 + PTY + shell + 回显
 //! 2. TOFU：首次连接记录指纹；已记录且一致放行
@@ -10,15 +10,21 @@
 use russh::server::{self, Auth, Msg, Session as ServerSession};
 use russh::server::Server as _;
 use russh::{Channel, ChannelId, ChannelMsg};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use termix_lib::ssh::{Auth as ClientAuth, SshSession};
+use termix_lib::ssh::{
+    list_agent_keys, try_auth_with_agent, Auth as ClientAuth, AuthPromptCb, AuthPromptItem,
+    ClientHandler, SshSession,
+};
 
 const TEST_USER: &str = "tester";
 const TEST_PASS: &str = "correct-pass-123";
+const TEST_OTP: &str = "654321";
 
 /* ---------- 测试服务器 ---------- */
 
@@ -27,6 +33,10 @@ struct TestServer {
     port: u16,
     forwarded: Option<ChannelId>,
     events: Arc<Mutex<Vec<&'static str>>>,
+    allowed_pubkey: Option<russh::keys::PublicKey>,
+    mfa_round: u8,
+    try_open_agent: bool,
+    agent_open_rejected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl server::Server for TestServer {
@@ -48,6 +58,81 @@ impl server::Handler for TestServer {
                 partial_success: false,
             })
         }
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == TEST_USER {
+            if let Some(ref allowed) = self.allowed_pubkey {
+                if key.public_key.key_data() == allowed.key_data() {
+                    self.events.lock().await.push("auth_publickey_ok");
+                    return Ok(Auth::Accept);
+                }
+            }
+        }
+        Ok(Auth::reject())
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        _submethods: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if user != TEST_USER {
+            return Ok(Auth::reject());
+        }
+        match self.mfa_round {
+            0 => {
+                // RFC 4256: 第 1 轮返回空 prompts 提示帧，客户端应自动应答不阻塞用户
+                self.mfa_round = 1;
+                Ok(Auth::Partial {
+                    name: Cow::Borrowed("MFA Banner"),
+                    instructions: Cow::Borrowed("Welcome to 2FA SSH"),
+                    prompts: Cow::Borrowed(&[]),
+                })
+            }
+            1 => {
+                // 确认空 prompts 应答收到，再发送密码（隐藏）+ OTP（回显）两项提示
+                let answers: Vec<_> = response.map(|r| r.collect()).unwrap_or_default();
+                if !answers.is_empty() {
+                    return Ok(Auth::reject());
+                }
+                self.mfa_round = 2;
+                Ok(Auth::Partial {
+                    name: Cow::Borrowed("MFA Verification"),
+                    instructions: Cow::Borrowed("Enter password and 6-digit OTP"),
+                    prompts: Cow::Borrowed(&[
+                        (Cow::Borrowed("Password: "), false),
+                        (Cow::Borrowed("OTP Code: "), true),
+                    ]),
+                })
+            }
+            _ => {
+                let answers: Vec<String> = response
+                    .map(|r| r.map(|b| String::from_utf8_lossy(&b).to_string()).collect())
+                    .unwrap_or_default();
+                if answers.len() == 2 && answers[0] == TEST_PASS && answers[1] == TEST_OTP {
+                    self.events.lock().await.push("auth_ki_ok");
+                    Ok(Auth::Accept)
+                } else {
+                    Ok(Auth::reject())
+                }
+            }
+        }
+    }
+
+    async fn agent_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut ServerSession,
+    ) -> Result<bool, Self::Error> {
+        self.events.lock().await.push("agent_request");
+        session.channel_success(channel)?;
+        Ok(true)
     }
 
     async fn channel_open_session(
@@ -106,6 +191,16 @@ impl server::Handler for TestServer {
     ) -> Result<(), Self::Error> {
         self.events.lock().await.push("shell_request");
         session.channel_success(channel)?;
+        if self.try_open_agent {
+            let rejected = self.agent_open_rejected.clone();
+            let handle = session.handle();
+            tokio::spawn(async move {
+                match handle.channel_open_agent().await {
+                    Ok(_) => rejected.store(false, std::sync::atomic::Ordering::SeqCst),
+                    Err(_) => rejected.store(true, std::sync::atomic::Ordering::SeqCst),
+                }
+            });
+        }
         Ok(())
     }
 
@@ -130,10 +225,18 @@ struct TestRig {
     db_path: std::path::PathBuf,
     db: Arc<std::sync::Mutex<rusqlite::Connection>>,
     events: Arc<Mutex<Vec<&'static str>>>,
+    agent_open_rejected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl TestRig {
     async fn start() -> Self {
+        Self::start_with_opts(None, false).await
+    }
+
+    async fn start_with_opts(
+        allowed_pubkey: Option<russh::keys::PublicKey>,
+        try_open_agent: bool,
+    ) -> Self {
         let key = russh::keys::PrivateKey::random(
             &mut rand::rng(),
             russh::keys::Algorithm::Ed25519,
@@ -149,9 +252,19 @@ impl TestRig {
         let port = socket.local_addr().unwrap().port();
         let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
         let events_for_task = events.clone();
+        let agent_open_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rejected_for_task = agent_open_rejected.clone();
 
         tokio::spawn(async move {
-            let mut sh = TestServer { events: events_for_task, port, forwarded: None };
+            let mut sh = TestServer {
+                events: events_for_task,
+                port,
+                forwarded: None,
+                allowed_pubkey,
+                mfa_round: 0,
+                try_open_agent,
+                agent_open_rejected: rejected_for_task,
+            };
             let server = sh.run_on_socket(config, &socket);
             let _ = server.await;
         });
@@ -169,6 +282,7 @@ impl TestRig {
             db_path,
             db: Arc::new(std::sync::Mutex::new(conn)),
             events,
+            agent_open_rejected,
         }
     }
 
@@ -218,7 +332,7 @@ async fn saved_host_connects_through_two_jumps() {
             let id = db::save_host(&conn, &db::HostInput {
                 id: None, label: label.into(), hostname: "127.0.0.1".into(),
                 username: TEST_USER.into(), port: rig.port, group_name: "test".into(),
-                auth_type: "password".into(), secret: None, key_path: None, jump_host_id,
+                auth_type: "password".into(), secret: None, key_path: None, jump_host_id, forward_agent: false,
             }).unwrap();
             db::set_secret(&conn, id, TEST_PASS).unwrap();
             jump_host_id = Some(id);
@@ -365,6 +479,7 @@ fn test_hostbook_crud() {
         auth_type: "password".into(),
         key_path: None,
         jump_host_id: None,
+        forward_agent: false,
         secret: Some("never-stored-here".into()),
     };
     let id = termix_lib::db::save_host(&conn, &input).unwrap();
@@ -391,6 +506,7 @@ fn test_hostbook_crud() {
         auth_type: "key".into(),
         key_path: Some("/path/to/key".into()),
         jump_host_id: None,
+        forward_agent: true,
         secret: None,
     };
     termix_lib::db::save_host(&conn, &updated).unwrap();
@@ -398,6 +514,7 @@ fn test_hostbook_crud() {
     assert_eq!(got2.label, "生产机改名");
     assert_eq!(got2.hostname, "192.0.2.11");
     assert_eq!(got2.key_path.as_deref(), Some("/path/to/key"));
+    assert_eq!(got2.forward_agent, true);
     println!("[OK] 更新主机生效");
 
     termix_lib::db::delete_host(&conn, id).unwrap();
@@ -431,4 +548,351 @@ fn test_db_secret_roundtrip() {
 
     drop(conn);
     let _ = std::fs::remove_file(&db_path);
+}
+
+/* ---------- 新增认证与转发端到端测试 ---------- */
+
+/// 真实多轮 Keyboard-Interactive / MFA 端到端测试：
+/// 1) 第 1 轮空 prompts Banner 自动应答不打扰用户；
+/// 2) 第 2 轮 Password (echo=false) + OTP (echo=true) 正确提交 → 登录成功并回显；
+/// 3) 错误 OTP → 被服务器拒绝；
+/// 4) 用户取消（返回 None）→ 立即报错中止。
+#[tokio::test]
+async fn test_keyboard_interactive_multi_round_mfa_and_cancel() {
+    let rig = TestRig::start().await;
+    let prompt_calls = Arc::new(Mutex::new(Vec::<(String, String, Vec<(String, bool)>)>::new()));
+
+    // 成功路径
+    let calls_ok = prompt_calls.clone();
+    let cb_ok: AuthPromptCb = Arc::new(move |name, instructions, items: Vec<AuthPromptItem>| {
+        let calls = calls_ok.clone();
+        Box::pin(async move {
+            calls.lock().await.push((
+                name,
+                instructions,
+                items.into_iter().map(|i| (i.prompt, i.echo)).collect(),
+            ));
+            Some(vec![TEST_PASS.to_string(), TEST_OTP.to_string()])
+        })
+    });
+    let handle = SshSession::connect_raw_with_all(
+        rig.db.clone(),
+        "127.0.0.1",
+        rig.port,
+        TEST_USER,
+        &ClientAuth::KeyboardInteractive,
+        None,
+        false,
+        Some(cb_ok),
+    )
+    .await
+    .expect("MFA 认证应成功");
+    let mut sess = SshSession::open_pty_on_handle_with_agent(handle, None, false)
+        .await
+        .expect("MFA 会话打开 PTY 应成功");
+    let mut channel = sess.channel.take().unwrap();
+    let _ = channel.data_bytes(b"mfa-ok".to_vec()).await;
+    let echoed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match channel.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    let text = String::from_utf8_lossy(&data);
+                    if text.contains("mfa-ok") {
+                        return text.to_string();
+                    }
+                }
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        String::new()
+    })
+    .await
+    .expect("MFA 回显超时");
+    assert!(echoed.starts_with("ECHO:mfa-ok"), "回显异常: {echoed}");
+    let captured = prompt_calls.lock().await;
+    assert_eq!(captured.len(), 1, "空 prompts banner 轮次不应触发弹窗");
+    assert_eq!(captured[0].0, "MFA Verification");
+    assert_eq!(
+        captured[0].2,
+        vec![
+            ("Password: ".to_string(), false),
+            ("OTP Code: ".to_string(), true),
+        ]
+    );
+    drop(captured);
+    assert!(rig.events.lock().await.contains(&"auth_ki_ok"));
+    drop(channel);
+    drop(sess);
+
+    // 错误 OTP → 拒绝
+    let cb_wrong: AuthPromptCb = Arc::new(|_, _, _| {
+        Box::pin(async { Some(vec![TEST_PASS.to_string(), "000000".to_string()]) })
+    });
+    let err_wrong = SshSession::connect_raw_with_all(
+        rig.db.clone(),
+        "127.0.0.1",
+        rig.port,
+        TEST_USER,
+        &ClientAuth::KeyboardInteractive,
+        None,
+        false,
+        Some(cb_wrong),
+    )
+    .await
+    .err()
+    .expect("错误 OTP 应被拒绝");
+    assert!(err_wrong.contains("拒绝"), "错误信息异常: {err_wrong}");
+
+    // 用户取消 → 立即返回取消错误
+    let cb_cancel: AuthPromptCb = Arc::new(|_, _, _| Box::pin(async { None }));
+    let err_cancel = SshSession::connect_raw_with_all(
+        rig.db.clone(),
+        "127.0.0.1",
+        rig.port,
+        TEST_USER,
+        &ClientAuth::KeyboardInteractive,
+        None,
+        false,
+        Some(cb_cancel),
+    )
+    .await
+    .err()
+    .expect("取消应报错");
+    assert!(err_cancel.contains("取消"), "错误信息异常: {err_cancel}");
+
+    rig.cleanup();
+}
+
+/// SSH Agent 转发（-A）端到端测试：
+/// - 默认（false）：不发 auth-agent-req，且服务端主动发起 channel_open_agent 会被客户端拒绝；
+/// - 开启（true）：auth-agent-req 在 shell_request 之前送达服务端。
+#[tokio::test]
+async fn test_agent_forward_opt_in_and_default_reject() {
+    // Case A: 默认关闭
+    let rig_off = TestRig::start_with_opts(None, true).await;
+    let h_off = SshSession::connect_raw_with_options(
+        rig_off.db.clone(),
+        "127.0.0.1",
+        rig_off.port,
+        TEST_USER,
+        &ClientAuth::Password { password: TEST_PASS.to_string() },
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let _s_off = SshSession::open_pty_on_handle_with_agent(h_off, None, false)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if rig_off.agent_open_rejected.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("默认关闭 Agent 转发时，服务端发起 channel_open_agent 应被拒绝");
+    assert!(
+        !rig_off.events.lock().await.contains(&"agent_request"),
+        "默认关闭时不应发送 agent_request"
+    );
+    rig_off.cleanup();
+
+    // Case B: 显式开启 -A
+    let rig_on = TestRig::start_with_opts(None, false).await;
+    let h_on = SshSession::connect_raw_with_options(
+        rig_on.db.clone(),
+        "127.0.0.1",
+        rig_on.port,
+        TEST_USER,
+        &ClientAuth::Password { password: TEST_PASS.to_string() },
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    let _s_on = SshSession::open_pty_on_handle_with_agent(h_on, None, true)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let evs = rig_on.events.lock().await;
+            if evs.contains(&"agent_request") && evs.contains(&"shell_request") {
+                let ia = evs.iter().position(|&e| e == "agent_request").unwrap();
+                let is = evs.iter().position(|&e| e == "shell_request").unwrap();
+                assert!(ia < is, "agent_request 必须在 shell_request 之前: {evs:?}");
+                return;
+            }
+            drop(evs);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("开启 -A 时服务端应收到 agent_request");
+    rig_on.cleanup();
+}
+
+/// 最小化 OpenSSH Agent 协议模拟服务端（运行在 tokio::io::duplex 上）：
+/// 严格实现 SSH_AGENTC_REQUEST_IDENTITIES (11) 与 SSH_AGENTC_SIGN_REQUEST (13)，
+/// 用于端到端验证 Termix 的 list_agent_keys + AgentSigner + try_auth_with_agent 全链路。
+fn spawn_mock_agent_server(
+    key: russh::keys::PrivateKey,
+    comment: &'static str,
+) -> tokio::io::DuplexStream {
+    let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+    tokio::spawn(async move {
+        let write_str = |buf: &mut Vec<u8>, bytes: &[u8]| {
+            buf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            buf.extend_from_slice(bytes);
+        };
+        let read_str = |slice: &[u8], pos: &mut usize| -> Option<Vec<u8>> {
+            if *pos + 4 > slice.len() {
+                return None;
+            }
+            let n = u32::from_be_bytes(slice[*pos..*pos + 4].try_into().ok()?) as usize;
+            *pos += 4;
+            if *pos + n > slice.len() {
+                return None;
+            }
+            let out = slice[*pos..*pos + n].to_vec();
+            *pos += n;
+            Some(out)
+        };
+        let pub_blob = {
+            use russh::keys::ssh_encoding::Encode;
+            let mut b = Vec::new();
+            key.public_key().key_data().encode(&mut b).unwrap();
+            b
+        };
+        loop {
+            let mut len_buf = [0u8; 4];
+            if server_io.read_exact(&mut len_buf).await.is_err() {
+                break;
+            }
+            let frame_len = u32::from_be_bytes(len_buf) as usize;
+            let mut frame = vec![0u8; frame_len];
+            if server_io.read_exact(&mut frame).await.is_err() {
+                break;
+            }
+            let mut reply = Vec::new();
+            match frame.first().copied() {
+                Some(11) => {
+                    // SSH_AGENT_IDENTITIES_ANSWER (12)
+                    reply.push(12);
+                    reply.extend_from_slice(&1u32.to_be_bytes());
+                    write_str(&mut reply, &pub_blob);
+                    write_str(&mut reply, comment.as_bytes());
+                }
+                Some(13) => {
+                    // SSH_AGENTC_SIGN_REQUEST (13) -> SSH_AGENT_SIGN_RESPONSE (14)
+                    let mut pos = 1usize;
+                    let req_blob = read_str(&frame, &mut pos).unwrap_or_default();
+                    let data = read_str(&frame, &mut pos).unwrap_or_default();
+                    if req_blob == pub_blob {
+                        let sig: russh::keys::ssh_key::Signature =
+                            russh::keys::signature::Signer::try_sign(&key, &data).unwrap();
+                        use russh::keys::ssh_encoding::Encode;
+                        let mut sig_blob = Vec::new();
+                        sig.encode(&mut sig_blob).unwrap();
+                        reply.push(14);
+                        write_str(&mut reply, &sig_blob);
+                    } else {
+                        reply.push(5); // SSH_AGENT_FAILURE
+                    }
+                }
+                _ => reply.push(5),
+            }
+            let len_bytes = (reply.len() as u32).to_be_bytes();
+            if server_io.write_all(&len_bytes).await.is_err()
+                || server_io.write_all(&reply).await.is_err()
+                || server_io.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    client_io
+}
+
+#[tokio::test]
+async fn test_ssh_agent_auth_real_protocol_and_list_keys() {
+    let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+        .expect("生成 Agent 测试密钥失败");
+    let pubkey = key.public_key().clone();
+    let other_key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+        .unwrap();
+
+    // 1. 验证 list_agent_keys 真实协议解码
+    let io_list = spawn_mock_agent_server(key.clone(), "e2e@termix");
+    let agent_list = russh::keys::agent::client::AgentClient::connect(io_list);
+    let st = list_agent_keys("Mock Agent", agent_list).await;
+    assert!(st.available);
+    assert_eq!(st.source, "Mock Agent");
+    assert_eq!(st.keys.len(), 1);
+    assert_eq!(st.keys[0].comment, "e2e@termix");
+    assert_eq!(
+        st.keys[0].fingerprint,
+        pubkey.fingerprint(russh::keys::HashAlg::Sha256).to_string()
+    );
+
+    // 2. 启动允许该公钥的真实 russh 服务端，验证 try_auth_with_agent 签名认证通过
+    let rig = TestRig::start_with_opts(Some(pubkey), false).await;
+    let stream_ok = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let handler_ok = ClientHandler::new(
+        rig.db.clone(),
+        "127.0.0.1",
+        rig.port,
+        Arc::new(std::sync::Mutex::new(None)),
+    );
+    let mut handle_ok = russh::client::connect_stream(
+        Arc::new(russh::client::Config::default()),
+        stream_ok,
+        handler_ok,
+    )
+    .await
+    .unwrap();
+    let io_ok = spawn_mock_agent_server(key, "e2e@termix");
+    let agent_ok = russh::keys::agent::client::AgentClient::connect(io_ok);
+    let (ok, count) = try_auth_with_agent(&mut handle_ok, TEST_USER, "Mock Agent", agent_ok, &None)
+        .await
+        .expect("Agent 签名认证应无错误");
+    assert!(ok, "匹配公钥应认证通过");
+    assert_eq!(count, 1);
+    assert!(rig.events.lock().await.contains(&"auth_publickey_ok"));
+    let _pty = SshSession::open_pty_on_handle(handle_ok, None)
+        .await
+        .expect("Agent 认证后打开 PTY 应成功");
+
+    // 3. 验证不匹配的公钥被服务器拒绝
+    let stream_bad = tokio::net::TcpStream::connect(("127.0.0.1", rig.port))
+        .await
+        .unwrap();
+    let handler_bad = ClientHandler::new(
+        rig.db.clone(),
+        "127.0.0.1",
+        rig.port,
+        Arc::new(std::sync::Mutex::new(None)),
+    );
+    let mut handle_bad = russh::client::connect_stream(
+        Arc::new(russh::client::Config::default()),
+        stream_bad,
+        handler_bad,
+    )
+    .await
+    .unwrap();
+    let io_bad = spawn_mock_agent_server(other_key, "wrong@termix");
+    let agent_bad = russh::keys::agent::client::AgentClient::connect(io_bad);
+    let (ok_bad, count_bad) =
+        try_auth_with_agent(&mut handle_bad, TEST_USER, "Mock Agent", agent_bad, &None)
+            .await
+            .unwrap();
+    assert!(!ok_bad, "不匹配公钥应被拒绝");
+    assert_eq!(count_bad, 1);
+
+    rig.cleanup();
 }

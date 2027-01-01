@@ -112,7 +112,8 @@ function showConnError(msg) {
 
 /* ================= 通用子弹窗 ================= */
 let subModalOnOk = null;
-function openSubModal(title, html, okText, onOk) {
+let subModalOnCancel = null;
+function openSubModal(title, html, okText, onOk, onCancel = null) {
   $('sub-modal-title').textContent = title;
   $('sub-modal-body').innerHTML = html;
   const okBtn = $('sub-modal-ok');
@@ -124,11 +125,15 @@ function openSubModal(title, html, okText, onOk) {
     okBtn.style.display = 'none';
     subModalOnOk = null;
   }
+  subModalOnCancel = onCancel;
   $('sub-modal-overlay').hidden = false;
 }
 function closeSubModal() {
   $('sub-modal-overlay').hidden = true;
+  const onCancel = subModalOnCancel;
   subModalOnOk = null;
+  subModalOnCancel = null;
+  if (onCancel) onCancel();
 }
 $('sub-modal-ok').addEventListener('click', async () => {
   if (subModalOnOk) await subModalOnOk();
@@ -1569,7 +1574,7 @@ async function duplicateSession(id, opts = {}) {
     }
     const baseName = preferredBase || s.baseName || stripSessionSuffix(s.name);
     return establishConnect(
-      connId => invoke('ssh_connect', { host: m.host, port: m.port || 22, username: m.username || 'root', auth: m.auth, jumpHostId: m.jumpHostId ?? null, connId }),
+      connId => invoke('ssh_connect', { host: m.host, port: m.port || 22, username: m.username || 'root', auth: m.auth, jumpHostId: m.jumpHostId ?? null, forwardAgent: !!m.forwardAgent, connId }),
       baseName,
       m,
       {
@@ -2016,6 +2021,63 @@ listen('ssh-connect-log', ev => {
   if (connState.activeId === p.conn_id) appendConnLog(p);
 });
 
+const authPromptQueue = [];
+let activeAuthPrompt = null;
+
+function flushNextAuthPrompt() {
+  if (activeAuthPrompt || !authPromptQueue.length) return;
+  const req = authPromptQueue.shift();
+  activeAuthPrompt = req;
+  const prompts = Array.isArray(req.prompts) ? req.prompts : [];
+  const intro = req.instructions
+    ? `<div style="font-size:12px;color:var(--text-muted);white-space:pre-wrap;margin-bottom:10px">${escapeHtml(req.instructions)}</div>`
+    : '';
+  const fields = prompts.map((p, i) =>
+    `<label>${escapeHtml(p.prompt || `提示 ${i + 1}`)}<input id="ki-ans-${i}" type="${p.echo ? 'text' : 'password'}" autocomplete="off" spellcheck="false"></label>`
+  ).join('');
+  let settled = false;
+  const respond = responses => {
+    if (settled) return;
+    settled = true;
+    activeAuthPrompt = null;
+    subModalOnCancel = null;
+    invoke('ssh_auth_prompt_respond', { requestId: req.request_id, responses }).catch(() => {});
+    flushNextAuthPrompt();
+  };
+  openSubModal(
+    req.name || '交互式 / MFA 认证',
+    intro + fields,
+    '提交',
+    () => {
+      const answers = prompts.map((_, i) => $(`ki-ans-${i}`)?.value ?? '');
+      respond(answers);
+      closeSubModal();
+    },
+    () => respond(null)
+  );
+  setTimeout(() => {
+    const first = $('ki-ans-0');
+    if (first) first.focus();
+    prompts.forEach((_, i) => {
+      const el = $(`ki-ans-${i}`);
+      el?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          $('sub-modal-ok')?.click();
+        }
+      });
+    });
+  }, 40);
+}
+
+function handleAuthPromptEvent(req) {
+  if (!req?.request_id) return;
+  authPromptQueue.push(req);
+  flushNextAuthPrompt();
+}
+
+listen('ssh-auth-prompt', ev => handleAuthPromptEvent(ev.payload));
+
 async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) {
   clearErroredPendingTabs();
   const baseName = String(opts.baseName ?? name ?? '').trim() || 'session';
@@ -2307,7 +2369,7 @@ async function connectSavedHost(h, opts = {}) {
   try {
     let hasSecret = true;
     try { hasSecret = await invoke('host_has_secret', { hostId: target.id }); } catch (e) {}
-    if (hasSecret || target.auth_type === 'key') {
+    if (hasSecret || target.auth_type === 'key' || target.auth_type === 'agent' || target.auth_type === 'keyboard_interactive') {
       return await establishConnect(
         connId => invoke('ssh_connect_saved', { hostId: target.id, connId }),
         name,
@@ -2992,7 +3054,7 @@ function makeHostCard(h, isRecent) {
     `<div class="card-icon-block ${ic.cls}">${ic.svg}</div>` +
     '<div class="card-main">' +
     `<h3>${escapeHtml(h.label || h.hostname)}${tagHtml}</h3>` +
-    `<p>ssh, ${escapeHtml(h.username)}${h.port !== 22 ? ':' + h.port : ''}${h.auth_type === 'key' ? ' · key' : ''}</p>` +
+    `<p>ssh, ${escapeHtml(h.username)}${h.port !== 22 ? ':' + h.port : ''}${h.auth_type === 'key' ? ' · key' : h.auth_type === 'agent' ? ' · agent' : h.auth_type === 'keyboard_interactive' ? ' · mfa' : ''}${h.forward_agent ? ' · -A' : ''}</p>` +
     when +
     '</div>' +
     '<div class="card-actions">' +
@@ -3081,6 +3143,11 @@ function showModal(title, isEdit) {
 }
 function hideModal() { $('modal-overlay').hidden = true; clearModalError(); }
 
+function normalizeAuthType(raw) {
+  if (raw === 'key' || raw === 'agent' || raw === 'keyboard_interactive') return raw;
+  return 'password';
+}
+
 function populateJumpHostSelect(excludeId, selectedId) {
   const sel = $('f-jump-host');
   if (!sel) return;
@@ -3097,14 +3164,45 @@ function populateJumpHostSelect(excludeId, selectedId) {
   sel.innerHTML = opts.join('');
 }
 
+function syncAuthRows(auth) {
+  if ($('f-password-row')) $('f-password-row').hidden = auth !== 'password';
+  if ($('f-key-row')) $('f-key-row').hidden = auth !== 'key';
+  if ($('f-agent-row')) $('f-agent-row').hidden = auth !== 'agent';
+  if ($('f-ki-row')) $('f-ki-row').hidden = auth !== 'keyboard_interactive';
+  if (auth === 'agent') probeAgentUI();
+}
+
+async function probeAgentUI() {
+  const el = $('f-agent-status');
+  if (!el) return;
+  el.style.color = 'var(--text-muted)';
+  el.textContent = '正在探测本机 SSH Agent…';
+  try {
+    const st = await invoke('ssh_agent_status');
+    if (st.available) {
+      el.style.color = st.keys?.length ? '#34d399' : '#fbbf24';
+      const detail = st.keys?.length
+        ? st.keys.slice(0, 3).map(k => `${k.algorithm}${k.comment ? ` (${k.comment})` : ''}`).join(' · ')
+        : '未加载密钥，请先运行 ssh-add';
+      el.textContent = `● ${st.source} · ${st.keys?.length || 0} 把密钥 — ${detail}`;
+    } else {
+      el.style.color = '#f87171';
+      el.textContent = st.error || '未检测到运行中的 SSH Agent';
+    }
+  } catch (err) {
+    el.style.color = '#f87171';
+    el.textContent = `探测失败: ${err}`;
+  }
+}
+
 function openModalForNew() {
   editingHostId = null;
   ['f-label', 'f-group', 'f-host', 'f-username', 'f-password', 'f-keypath'].forEach(id => $(id).value = '');
   $('f-port').value = '22';
   populateJumpHostSelect(null, null);
+  if ($('f-forward-agent')) $('f-forward-agent').checked = false;
   document.querySelector('input[name=f-auth][value=password]').checked = true;
-  $('f-password-row').hidden = false;
-  $('f-key-row').hidden = true;
+  syncAuthRows('password');
   clearModalError();
   showModal('新建主机', false);
 }
@@ -3120,10 +3218,10 @@ function openModalForConnect(h, hint) {
   $('f-password').value = '';
   $('f-keypath').value = h.key_path || '';
   populateJumpHostSelect(h.id, h.jump_host_id || null);
-  const auth = h.auth_type === 'key' ? 'key' : 'password';
+  if ($('f-forward-agent')) $('f-forward-agent').checked = !!h.forward_agent;
+  const auth = normalizeAuthType(h.auth_type);
   document.querySelector(`input[name=f-auth][value=${auth}]`).checked = true;
-  $('f-password-row').hidden = auth === 'key';
-  $('f-key-row').hidden = auth !== 'key';
+  syncAuthRows(auth);
   clearModalError();
   $('modal-title').textContent = `连接 · ${h.label || h.username + '@' + h.hostname}`;
   $('modal-save').textContent = '保存';
@@ -3142,10 +3240,10 @@ function openModalForEdit(h) {
   $('f-password').value = '';
   $('f-keypath').value = h.key_path || '';
   populateJumpHostSelect(h.id, h.jump_host_id || null);
-  const auth = h.auth_type === 'key' ? 'key' : 'password';
+  if ($('f-forward-agent')) $('f-forward-agent').checked = !!h.forward_agent;
+  const auth = normalizeAuthType(h.auth_type);
   document.querySelector(`input[name=f-auth][value=${auth}]`).checked = true;
-  $('f-password-row').hidden = auth === 'key';
-  $('f-key-row').hidden = auth !== 'key';
+  syncAuthRows(auth);
   clearModalError();
   showModal(`编辑主机${h.label ? ' · ' + h.label : ''}`, true);
 }
@@ -3157,18 +3255,16 @@ function openModalForQuick(user, host, port) {
   $('f-username').value = user || '';
   $('f-port').value = port || '22';
   populateJumpHostSelect(null, null);
+  if ($('f-forward-agent')) $('f-forward-agent').checked = false;
   document.querySelector('input[name=f-auth][value=password]').checked = true;
-  $('f-password-row').hidden = false;
-  $('f-key-row').hidden = true;
+  syncAuthRows('password');
   clearModalError();
   showModal('快速连接', false);
 }
 
 document.querySelectorAll('input[name=f-auth]').forEach(radio => {
   radio.addEventListener('change', () => {
-    const isKey = radio.value === 'key' && radio.checked;
-    $('f-password-row').hidden = isKey;
-    $('f-key-row').hidden = !isKey;
+    if (radio.checked) syncAuthRows(radio.value);
   });
 });
 
@@ -3184,6 +3280,7 @@ function readModalInput() {
     auth_type: authType,
     key_path: authType === 'key' ? $('f-keypath').value.trim() : null,
     jump_host_id: $('f-jump-host')?.value ? parseInt($('f-jump-host').value, 10) : null,
+    forward_agent: !!$('f-forward-agent')?.checked,
     secret: $('f-password').value || null,
   };
 }
@@ -3223,18 +3320,24 @@ async function doModalConnect() {
       showModalError('保存失败: ' + String(err).split('\n')[0]);
     }
   } else if (authType === 'password' && !typedPassword) {
-    showModalError('请填写密码，或改用私钥认证');
+    showModalError('请填写密码，或改用私钥 / SSH Agent / 交互 MFA 认证');
     $('f-password').focus();
   } else {
     const auth = authType === 'password'
       ? { type: 'password', password: typedPassword }
-      : { type: 'key', key_path: $('f-keypath').value.trim() };
+      : authType === 'agent'
+        ? { type: 'agent' }
+        : authType === 'keyboard_interactive'
+          ? { type: 'keyboard_interactive' }
+          : { type: 'key', key_path: $('f-keypath').value.trim() };
     const port = parseInt($('f-port').value, 10) || 22;
-    const jumpHostId = readModalInput().jump_host_id;
+    const modalInput = readModalInput();
+    const jumpHostId = modalInput.jump_host_id;
+    const forwardAgent = modalInput.forward_agent;
     await establishConnect(
-      connId => invoke('ssh_connect', { host: hostname, port, username, auth, jumpHostId, connId }),
+      connId => invoke('ssh_connect', { host: hostname, port, username, auth, jumpHostId, forwardAgent, connId }),
       `${username}@${hostname}`,
-      { kind: 'quick', host: hostname, port, username, auth, jumpHostId },
+      { kind: 'quick', host: hostname, port, username, auth, jumpHostId, forwardAgent },
       {
         subtitle: `SSH ${username}@${hostname}:${port}`,
         icon: pickHostIcon({ label: hostname, hostname }),
@@ -3248,7 +3351,7 @@ $('modal-save').addEventListener('click', async () => {
   if (!input.hostname) { showModalError('请填写主机地址'); $('f-host').focus(); return; }
   if (!input.label) input.label = `${input.username}@${input.hostname}`;
   if (!editingHostId && !input.secret && input.auth_type === 'password') {
-    showModalError('新增主机请填写密码，或改用私钥');
+    showModalError('新增主机请填写密码，或改用私钥 / SSH Agent / 交互 MFA');
     return;
   }
   try {
@@ -7660,7 +7763,7 @@ function parseCsvRows(text) {
 }
 
 function buildHostsCsv(hosts = allHosts) {
-  const header = ['label', 'group', 'hostname', 'port', 'username', 'auth_type', 'key_path', 'starred', 'tag', 'tag_color'];
+  const header = ['label', 'group', 'hostname', 'port', 'username', 'auth_type', 'key_path', 'starred', 'tag', 'tag_color', 'forward_agent'];
   const lines = [header.join(',')];
   hosts.forEach(h => {
     const hm = getHostMeta(h.id);
@@ -7675,6 +7778,7 @@ function buildHostsCsv(hosts = allHosts) {
       hm.starred ? '1' : '0',
       hm.tag || '',
       hm.color || '',
+      h.forward_agent ? '1' : '0',
     ].map(csvEscapeCell).join(','));
   });
   return '\uFEFF' + lines.join('\r\n') + '\r\n';
@@ -7700,8 +7804,13 @@ function parseHostsCsv(csvText) {
     const port = Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 22;
     const authRaw = get('auth_type').toLowerCase();
     const keyPath = get('key_path');
-    const auth_type = authRaw === 'key' || (!!keyPath && authRaw !== 'password') ? 'key' : 'password';
+    const auth_type = authRaw === 'agent'
+      ? 'agent'
+      : (authRaw === 'keyboard_interactive' || authRaw === 'mfa' || authRaw === 'kbd-interactive')
+        ? 'keyboard_interactive'
+        : (authRaw === 'key' || (!!keyPath && authRaw !== 'password') ? 'key' : 'password');
     const starredRaw = get('starred').toLowerCase();
+    const fwdRaw = get('forward_agent').toLowerCase();
     items.push({
       label: get('label') || hostname,
       group_name: get('group') || get('group_name') || '默认',
@@ -7710,6 +7819,7 @@ function parseHostsCsv(csvText) {
       username: get('username') || get('user') || 'root',
       auth_type,
       key_path: auth_type === 'key' ? (keyPath || null) : null,
+      forward_agent: fwdRaw === '1' || fwdRaw === 'true' || fwdRaw === 'yes',
       starred: starredRaw === '1' || starredRaw === 'true' || starredRaw === 'yes',
       tag: get('tag'),
       tag_color: get('tag_color'),
@@ -7762,6 +7872,7 @@ $('csv-file-input')?.addEventListener('change', async e => {
           auth_type: item.auth_type,
           key_path: item.key_path,
           jump_host_id: null,
+          forward_agent: !!item.forward_agent,
           secret: null,
         },
       });
