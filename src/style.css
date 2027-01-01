@@ -1499,6 +1499,8 @@ body {
   color: #fff; background: var(--env-color, var(--accent));
 }
 .session-tab.has-env { border-top: 2px solid var(--env-color, var(--accent)); }
+.session-tab.drop-before { box-shadow: inset 2.5px 0 0 var(--accent); }
+.session-tab.drop-after { box-shadow: inset -2.5px 0 0 var(--accent); }
 .env-preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; }
 .env-swatch-btn {
   display: inline-flex; align-items: center; gap: 5px;

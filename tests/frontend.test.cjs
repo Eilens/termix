@@ -832,3 +832,18 @@ test('auto-reconnect schedules capped backoff countdowns and cancels cleanly', (
   ctx.scheduleAutoReconnect('s1');
   assert.equal(run('autoReconnectState.has("s1")'), false);
 });
+
+test('reorderSessionTab updates both Map cycling order and DOM order', () => {
+  const { $, ctx, run } = fixture();
+  run(`
+    const mk = id => ({ name: id, tabEl: { id } });
+    sessions.set('a', mk('a'));
+    sessions.set('b', mk('b'));
+    sessions.set('c', mk('c'));
+  `);
+  assert.equal(ctx.reorderSessionTab('c', 'a', false), true);
+  assert.deepEqual([...run('[...sessions.keys()]')], ['c', 'a', 'b']);
+  assert.equal(ctx.reorderSessionTab('c', 'b', true), true);
+  assert.deepEqual([...run('[...sessions.keys()]')], ['a', 'b', 'c']);
+  assert.equal(ctx.reorderSessionTab('a', 'a', false), false);
+});

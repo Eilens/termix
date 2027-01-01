@@ -12,7 +12,17 @@ const { listen } = window.__TAURI__.event;
     const maximized = await w.isMaximized();
     maximized ? w.unmaximize() : w.maximize();
   });
-  document.getElementById('win-close').addEventListener('click', () => w.close());
+  document.getElementById('win-close').addEventListener('click', async () => {
+    if (typeof editorState !== 'undefined' && editorState.open && editorState.dirty) {
+      const ok = await showConfirm({
+        title: '有未保存的远程文件',
+        message: `「${editorState.path}」有未保存的修改，确定放弃修改并关闭 Termix？`,
+        confirmText: '放弃并关闭',
+      });
+      if (!ok) return;
+    }
+    w.close();
+  });
 
   const topbar = document.getElementById('topbar');
   topbar.addEventListener('mousedown', e => {
@@ -3929,6 +3939,35 @@ function showDropHint(zone, selfOnly = false) {
   ov.hidden = false;
 }
 
+function reorderSessionTab(sid, targetSid, insertAfter = false) {
+  if (!sid || !targetSid || sid === targetSid) return false;
+  if (!sessions.has(sid) || !sessions.has(targetSid)) return false;
+  const entries = [...sessions.entries()];
+  const fromIdx = entries.findIndex(([k]) => k === sid);
+  if (fromIdx === -1) return false;
+  const [moved] = entries.splice(fromIdx, 1);
+  let toIdx = entries.findIndex(([k]) => k === targetSid);
+  if (toIdx === -1) return false;
+  if (insertAfter) toIdx += 1;
+  entries.splice(toIdx, 0, moved);
+  sessions.clear();
+  entries.forEach(([k, v]) => sessions.set(k, v));
+
+  const tabsBar = $('session-tabs');
+  if (tabsBar && typeof tabsBar.insertBefore === 'function') {
+    entries.forEach(([, v]) => {
+      if (v.tabEl) tabsBar.appendChild?.(v.tabEl);
+    });
+  }
+  return true;
+}
+
+function clearTabReorderIndicators() {
+  document.querySelectorAll?.('.session-tab.drop-before, .session-tab.drop-after')?.forEach(el => {
+    el.classList.remove('drop-before', 'drop-after');
+  });
+}
+
 function attachPointerSplitDrag(el, sid, label, allowStart) {
   el.addEventListener('pointerdown', e => {
     if (e.button !== 0) return;
@@ -3941,6 +3980,7 @@ function attachPointerSplitDrag(el, sid, label, allowStart) {
     let done = false;
     let currentZone = null;
     let detachMode = false;
+    let reorderTarget = null; // { sid, after }
     let captured = false;
 
     const isSelfOnly = () => paneIds.length === 1 && paneIds[0] === sid;
@@ -3976,7 +4016,10 @@ function attachPointerSplitDrag(el, sid, label, allowStart) {
 
       const topbarRect = $('topbar')?.getBoundingClientRect();
       const overTopbar = canDetach() && topbarRect && mv.clientY <= topbarRect.bottom + 10;
+      const overTabsReorder = !canDetach() && topbarRect && mv.clientY <= topbarRect.bottom + 8 && el.classList?.contains('session-tab');
       const tabsBar = $('session-tabs');
+      clearTabReorderIndicators();
+      reorderTarget = null;
       if (overTopbar) {
         detachMode = true;
         currentZone = null;
@@ -3985,6 +4028,28 @@ function attachPointerSplitDrag(el, sid, label, allowStart) {
         if (nameEl) nameEl.textContent = '↑ 移出分屏（恢复独立标签）';
         const ov = $('split-drop-overlay');
         if (ov) ov.hidden = true;
+        return;
+      }
+      if (overTabsReorder) {
+        detachMode = false;
+        currentZone = null;
+        tabsBar?.classList.remove('drop-detach');
+        ghost.classList.remove('detach-mode');
+        if (nameEl) nameEl.textContent = sessions.get(sid)?.name || label;
+        const ov = $('split-drop-overlay');
+        if (ov) ov.hidden = true;
+        // 找到鼠标横向悬停的目标独立标签
+        for (const [otherId, otherSess] of sessions.entries()) {
+          if (otherId === sid || otherSess.tabEl.classList?.contains('in-workspace')) continue;
+          const r = otherSess.tabEl.getBoundingClientRect?.();
+          if (!r || r.width <= 0) continue;
+          if (mv.clientX >= r.left && mv.clientX <= r.right) {
+            const after = mv.clientX >= r.left + r.width / 2;
+            otherSess.tabEl.classList.add(after ? 'drop-after' : 'drop-before');
+            reorderTarget = { sid: otherId, after };
+            break;
+          }
+        }
         return;
       }
 
@@ -4036,9 +4101,12 @@ function attachPointerSplitDrag(el, sid, label, allowStart) {
         ghost.classList.remove('detach-mode');
       }
       $('session-tabs')?.classList.remove('drop-detach');
+      clearTabReorderIndicators();
       if (commit && started) {
         if (detachMode && canDetach()) {
           detachFromSplit(sid);
+        } else if (reorderTarget) {
+          reorderSessionTab(sid, reorderTarget.sid, reorderTarget.after);
         } else if (currentZone && !isSelfOnly()) {
           addSessionToSplit(sid, currentZone);
         }
