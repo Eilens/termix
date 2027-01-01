@@ -8,7 +8,7 @@
 </head>
 <body>
 <div id="app">
-  <!-- 顶栏：对标 Termius 原版 —— Vaults / SFTP / 会话标签 + 窗口控制 -->
+  <!-- 顶栏：对标 Termix 原版 —— Vaults / SFTP / 会话标签 + 窗口控制 -->
   <header id="topbar">
     <div class="topbar-left">
       <button id="top-tab-vaults" class="top-tab active" data-i18n-title="top.vaults">
@@ -134,6 +134,26 @@
             </div>
           </div>
 
+          <!-- 上次工作区恢复提示条 -->
+          <div id="ws-restore-banner" hidden>
+            <div class="ws-rb-left">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              <span id="ws-restore-text"></span>
+            </div>
+            <div class="ws-rb-actions">
+              <button id="btn-ws-restore-last" class="btn-primary-sm" type="button">恢复工作区</button>
+              <button id="btn-ws-dismiss-last" class="btn-tool" type="button">忽略</button>
+            </div>
+          </div>
+
+          <!-- 已保存工作区模板 -->
+          <div id="ws-templates-wrap" hidden>
+            <div class="section-head-row" style="margin: 14px 0 9px">
+              <div class="section-title" style="margin:0"><span>Workspaces</span> <span class="section-meta" id="ws-tpl-meta"></span></div>
+            </div>
+            <div id="ws-templates-grid" class="ws-tpl-grid"></div>
+          </div>
+
           <!-- 最近连接 -->
           <div id="recent-wrap" hidden>
             <div class="section-title"><span data-i18n="hosts.recent">Recent</span> <span class="section-meta" id="recent-meta"></span></div>
@@ -158,13 +178,17 @@
             <div id="ws-bar" hidden>
               <div class="ws-bar-left">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-                <span id="ws-bar-title">Workspace</span>
+                <span id="ws-bar-title" title="双击重命名工作区">Workspace</span>
                 <span id="ws-bar-count" class="pill info">2 panes</span>
+                <button id="ws-restore-max" class="ws-btn active" type="button" hidden data-i18n="ws.exit_max" title="退出临时最大化（双击窗格标题栏也可切换）">退出最大化</button>
               </div>
               <div class="ws-bar-right">
-                <button id="ws-layout-row" class="ws-btn" title="左右分屏">左右</button>
-                <button id="ws-layout-col" class="ws-btn" title="上下分屏">上下</button>
-                <button id="ws-ungroup" class="ws-btn" title="拆分为独立标签（不断开连接）">拆分</button>
+                <button id="ws-layout-row" class="ws-btn" type="button" data-i18n="ws.left_right" title="左右分屏">左右</button>
+                <button id="ws-layout-col" class="ws-btn" type="button" data-i18n="ws.top_bottom" title="上下分屏">上下</button>
+                <button id="ws-reset-ratio" class="ws-btn" type="button" data-i18n="ws.equal" title="重置为均等比例（也可双击分隔线）">等分</button>
+                <button id="ws-save-tpl" class="ws-btn" type="button" data-i18n="ws.save_layout" title="保存当前工作区布局以便下次一键恢复">保存布局</button>
+                <button id="ws-tpl-menu" class="ws-btn" type="button" data-i18n="ws.menu" title="管理与启动已保存的工作区">工作区 ▾</button>
+                <button id="ws-ungroup" class="ws-btn ws-btn-exit" type="button" data-i18n="ws.ungroup" title="取消分屏，恢复为独立标签（不断开连接）">取消分屏</button>
               </div>
             </div>
             <!-- FinalShell 风格实时服务器监控条（按需开启；本地终端和堡垒机 --interactive-only 模式自动隐藏/禁用） -->
@@ -194,7 +218,7 @@
                 <button id="btn-reconnect-close" class="btn-tool" type="button">关闭标签</button>
               </div>
             </div>
-            <!-- Termius 风格连接动画与实时日志层 -->
+            <!-- Termix 风格连接动画与实时日志层 -->
             <div id="conn-overlay" hidden>
               <div class="conn-card">
                 <div class="conn-header">
@@ -256,6 +280,7 @@
                 <button id="btn-toggle-qc" class="qc-chevron-btn" title="展开/收起快速命令栏">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
                 </button>
+                <button id="btn-term-sftp" class="status-btn" type="button" data-i18n="term.files" title="开关终端侧边 SFTP 文件管理器（随当前 SSH 主机自动切换）">文件</button>
                 <button id="btn-term-monitor" class="status-btn" type="button" title="开关实时服务器监控条（CPU/内存/磁盘/网速）">监控</button>
                 <button id="btn-term-highlight" class="status-btn" type="button" title="开关关键词高亮（ERROR/WARN/OK/IP）">高亮</button>
                 <button id="btn-term-broadcast" class="status-btn" type="button" title="广播输入：同步发送到所有终端（分屏时同步到可见窗格）">广播</button>
@@ -290,10 +315,13 @@
             </div>
           </div>
 
-          <!-- 右侧面板：对标 Termius（Snippets / History / Themes & Font） -->
+          <!-- 右侧面板：对标 Termix（Snippets / History / Themes & Font） -->
           <aside id="term-sidebar" hidden>
             <div class="ts-header">
               <div class="ts-tabs">
+                <button class="ts-tab-btn" data-ts-tab="sftp" title="SFTP 文件管理器">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                </button>
                 <button class="ts-tab-btn" data-ts-tab="snippets" data-i18n-title="nav.snippets" title="Snippets">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H6a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-2"/></svg>
                 </button>
@@ -376,6 +404,30 @@
               <div id="ts-snippet-list" class="ts-scroll ts-item-list"></div>
             </div>
 
+            <!-- SFTP 侧边文件管理器面板 -->
+            <div id="ts-panel-sftp" class="ts-panel" hidden>
+              <div class="ts-sftp-head">
+                <div class="ts-sftp-host-row">
+                  <span id="ts-sftp-host" class="ts-sftp-host">未连接主机</span>
+                  <div class="ts-sftp-mini-actions">
+                    <button id="ts-sftp-home" class="ts-mini-btn" type="button" title="主目录 ~">~</button>
+                    <button id="ts-sftp-up" class="ts-mini-btn" type="button" title="上级目录">↑</button>
+                    <button id="ts-sftp-refresh" class="ts-mini-btn" type="button" title="刷新目录">↻</button>
+                  </div>
+                </div>
+                <input id="ts-sftp-path" type="text" class="ts-search-input mono" placeholder="/path/to/dir">
+                <div class="ts-sftp-toolbar">
+                  <button id="ts-sftp-upload" class="ts-sftp-tool-btn" type="button" data-i18n="ts.sftp_upload" title="上传本地文件到当前目录">↑ 上传</button>
+                  <input id="ts-sftp-file-input" type="file" multiple hidden>
+                  <button id="ts-sftp-mkdir" class="ts-sftp-tool-btn" type="button" data-i18n="ts.sftp_mkdir" title="新建远程文件夹">+ 目录</button>
+                  <button id="ts-sftp-newfile" class="ts-sftp-tool-btn" type="button" data-i18n="ts.sftp_newfile" title="新建并编辑远程文本文件">+ 文件</button>
+                </div>
+                <input id="ts-sftp-filter" type="text" class="ts-search-input" data-i18n-placeholder="ts.sftp_filter_ph" placeholder="筛选当前目录…">
+              </div>
+              <div id="ts-sftp-list" class="ts-scroll ts-sftp-list"></div>
+              <div id="ts-sftp-status" class="ts-sftp-status">就绪</div>
+            </div>
+
             <!-- History / Logs 面板 -->
             <div id="ts-panel-history" class="ts-panel" hidden>
               <div class="ts-panel-head-row">
@@ -396,7 +448,7 @@
             <div class="page-actions">
               <select id="sftp-host-select" class="tool-select"></select>
               <button id="sftp-upload" class="btn-tool" title="上传本地文件到当前远程目录">↑ 上传</button>
-              <input id="sftp-file-input" type="file" hidden>
+              <input id="sftp-file-input" type="file" multiple hidden>
               <button id="sftp-mkdir" class="btn-tool" data-i18n="sftp.mkdir">新建文件夹</button>
               <button id="sftp-refresh" class="btn-primary-sm" data-i18n="sftp.refresh">刷新</button>
             </div>
@@ -735,6 +787,33 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
     <div class="modal-actions">
       <button id="sub-modal-ok" class="btn-primary">保存</button>
       <button id="sub-modal-cancel" class="btn-text">取消</button>
+    </div>
+  </div>
+</div>
+
+<!-- 远程文件在线编辑器（Ctrl+S 原子保存，保留原权限） -->
+<div id="editor-modal-overlay" hidden>
+  <div id="editor-modal" class="modal-card">
+    <div class="editor-head">
+      <div class="editor-title-wrap">
+        <span id="editor-dirty-dot" class="editor-dirty-dot" hidden title="有未保存的修改"></span>
+        <span id="editor-file-name" class="editor-file-name">文件</span>
+        <span id="editor-host-pill" class="pill info"></span>
+        <span id="editor-meta-pill" class="pill mono"></span>
+      </div>
+      <div class="editor-head-actions">
+        <button id="editor-wrap-btn" class="ws-btn active" type="button" data-i18n="editor.wrap" title="切换自动换行">换行</button>
+        <button id="editor-reload-btn" class="ws-btn" type="button" data-i18n="editor.reload" title="从服务器重新加载">↻ 重载</button>
+        <button id="editor-save-btn" class="btn-primary-sm" type="button" data-i18n="editor.save" title="保存 (Ctrl+S)">保存</button>
+        <button id="editor-close-btn" class="ts-close-btn" type="button" data-i18n-title="common.close" title="关闭 (Esc)">×</button>
+      </div>
+    </div>
+    <div id="editor-path-bar" class="editor-path-bar mono"></div>
+    <div id="editor-error-bar" class="editor-error-bar" hidden></div>
+    <textarea id="editor-textarea" class="editor-textarea mono" spellcheck="false" placeholder="加载中…"></textarea>
+    <div class="editor-foot">
+      <span id="editor-status-text">就绪</span>
+      <span id="editor-cursor-info" class="mono">行 1, 列 1 · UTF-8</span>
     </div>
   </div>
 </div>

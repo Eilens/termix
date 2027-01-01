@@ -159,7 +159,7 @@ impl TestRig {
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         let db_path = std::env::temp_dir().join(format!(
-            "termius-lite-test-{}-{:?}.db",
+            "termix-test-{}-{:?}.db",
             std::process::id(),
             std::time::SystemTime::now()
         ));
@@ -349,7 +349,7 @@ async fn test_wrong_password_rejected() {
 #[test]
 fn test_hostbook_crud() {
     let db_path = std::env::temp_dir().join(format!(
-        "termius-lite-crud-{}-{:?}.db",
+        "termix-crud-{}-{:?}.db",
         std::process::id(),
         std::time::SystemTime::now()
     ));

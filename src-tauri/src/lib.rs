@@ -659,6 +659,28 @@ async fn sftp_read_preview(
 }
 
 #[tauri::command]
+async fn sftp_read_text(
+    host_id: i64,
+    path: String,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<extras::SftpTextFile, String> {
+    extras::sftp_read_text(&db_state.0, &vault_state, host_id, &path).await
+}
+
+#[tauri::command]
+async fn sftp_save_text(
+    host_id: i64,
+    remote_path: String,
+    content: String,
+    overwrite: bool,
+    db_state: State<'_, DbState>,
+    vault_state: State<'_, vault::VaultState>,
+) -> Result<String, String> {
+    extras::sftp_save_text(&db_state.0, &vault_state, host_id, &remote_path, &content, overwrite).await
+}
+
+#[tauri::command]
 async fn sftp_mkdir(
     host_id: i64,
     path: String,
@@ -2279,19 +2301,6 @@ pub fn run() {
                 let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             }
             let db_path = dir.join("hosts.db");
-            // 若旧版 com.termius.lite/hosts.db 存在且新库尚未创建，自动迁移全部主机与配置
-            if !db_path.exists() {
-                if let Some(parent) = dir.parent() {
-                    let legacy_db = parent.join("com.termius.lite").join("hosts.db");
-                    if legacy_db.is_file() {
-                        if let Err(e) = std::fs::copy(&legacy_db, &db_path) {
-                            eprintln!("[termix] 迁移旧版数据库失败: {e}");
-                        } else {
-                            eprintln!("[termix] 已自动迁移旧版数据: {}", legacy_db.display());
-                        }
-                    }
-                }
-            }
             let conn = db::init(&db_path)?;
             #[cfg(unix)]
             {
@@ -2321,6 +2330,8 @@ pub fn run() {
             save_terminal_log,
             sftp_list,
             sftp_read_preview,
+            sftp_read_text,
+            sftp_save_text,
             sftp_mkdir,
             sftp_rename,
             sftp_remove,

@@ -18,6 +18,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MAX_JUMP_DEPTH: usize = 5;
 const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+const MAX_SFTP_EDIT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB 远程文本编辑上限
 const MAX_SFTP_UPLOAD_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 /// 从数据库加载主机的连接记录与解密后的认证信息。
@@ -294,6 +295,109 @@ pub async fn sftp_read_preview(
     drop(handle);
     drop(keepers);
     Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SftpTextFile {
+    pub path: String,
+    pub content: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub perm: String,
+    pub is_crlf: bool,
+}
+
+fn validate_text_edit_bytes(buf: &[u8]) -> Result<String, String> {
+    if buf.len() > MAX_SFTP_EDIT_BYTES {
+        return Err("文件超过 2 MiB，暂不支持在线编辑（请下载到本地编辑）".into());
+    }
+    if buf.contains(&0) {
+        return Err("检测到二进制文件（含 NUL 字节），不支持文本编辑".into());
+    }
+    String::from_utf8(buf.to_vec()).map_err(|_| "文件不是有效的 UTF-8 文本，暂不支持在线编辑".into())
+}
+
+fn split_remote_parent_and_name(path: &str) -> Result<(&str, &str), String> {
+    validate_operation_path(path)?;
+    if !path.starts_with('/') {
+        return Err("远程路径必须为绝对路径".into());
+    }
+    let idx = path.rfind('/').ok_or_else(|| "非法远程路径".to_string())?;
+    let name = &path[idx + 1..];
+    if name.is_empty() || matches!(name, "." | "..") || name.contains('\\') || name.chars().any(char::is_control) {
+        return Err("非法文件名".into());
+    }
+    let dir = if idx == 0 { "/" } else { &path[..idx] };
+    Ok((dir, name))
+}
+
+pub async fn sftp_read_text(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    path: &str,
+) -> Result<SftpTextFile, String> {
+    let (_dir, _name) = split_remote_parent_and_name(path)?;
+    let (sftp, handle, keepers) = open_sftp(db, vault_state, host_id).await?;
+    let meta = sftp
+        .symlink_metadata(path)
+        .await
+        .map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if !meta.is_regular() {
+        return Err("仅支持编辑普通文件（不支持目录、符号链接或特殊文件）".into());
+    }
+    if meta.size.unwrap_or(0) > MAX_SFTP_EDIT_BYTES as u64 {
+        return Err("文件超过 2 MiB，暂不支持在线编辑（请下载到本地编辑）".into());
+    }
+    let mut file = sftp
+        .open_with_flags(path, OpenFlags::READ)
+        .await
+        .map_err(|e| format!("打开远程文件失败: {e}"))?;
+    let mut buf = Vec::with_capacity(meta.size.unwrap_or(0).min(MAX_SFTP_EDIT_BYTES as u64) as usize);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("读取远程文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_SFTP_EDIT_BYTES {
+            return Err("文件超过 2 MiB，暂不支持在线编辑（请下载到本地编辑）".into());
+        }
+    }
+    drop(file);
+    drop(sftp);
+    drop(handle);
+    drop(keepers);
+    let content = validate_text_edit_bytes(&buf)?;
+    let is_crlf = content.contains("\r\n");
+    Ok(SftpTextFile {
+        path: path.to_owned(),
+        size: buf.len() as u64,
+        mtime: meta.mtime.unwrap_or(0) as u64,
+        perm: format_unix_mode(meta.permissions.unwrap_or(0), false),
+        is_crlf,
+        content,
+    })
+}
+
+pub async fn sftp_save_text(
+    db: &SharedDb,
+    vault_state: &vault::VaultState,
+    host_id: i64,
+    remote_path: &str,
+    content: &str,
+    overwrite: bool,
+) -> Result<String, String> {
+    let data = content.as_bytes();
+    if data.len() > MAX_SFTP_EDIT_BYTES {
+        return Err("保存内容超过 2 MiB 限制".into());
+    }
+    let (remote_dir, filename) = split_remote_parent_and_name(remote_path)?;
+    sftp_upload_file(db, vault_state, host_id, remote_dir, filename, data, overwrite).await
 }
 
 pub async fn sftp_download_file(
@@ -954,6 +1058,22 @@ mod tests {
         let invalid = serde_json::to_string(&bundle).unwrap();
         assert!(import_backup_json(&mut source, &vault, &invalid).is_err());
         assert_eq!(db::list_hosts(&source).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn validates_remote_text_edit_paths_and_content() {
+        assert_eq!(split_remote_parent_and_name("/etc/nginx/nginx.conf").unwrap(), ("/etc/nginx", "nginx.conf"));
+        assert_eq!(split_remote_parent_and_name("/hosts").unwrap(), ("/", "hosts"));
+        assert!(split_remote_parent_and_name("relative.txt").is_err());
+        assert!(split_remote_parent_and_name("/etc/").is_err());
+        assert!(split_remote_parent_and_name("/etc/..").is_err());
+        assert!(split_remote_parent_and_name("/tmp/bad\0name").is_err());
+
+        assert_eq!(validate_text_edit_bytes(b"hello\nworld").unwrap(), "hello\nworld");
+        assert!(validate_text_edit_bytes(b"bin\0data").is_err());
+        assert!(validate_text_edit_bytes(&[0xff, 0xfe]).is_err());
+        let too_big = vec![b'a'; MAX_SFTP_EDIT_BYTES + 1];
+        assert!(validate_text_edit_bytes(&too_big).is_err());
     }
 
     #[test]

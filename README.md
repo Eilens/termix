@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Termix (formerly Termius Lite) is a desktop SSH client for Windows, macOS, and Linux. Manage hosts, work in split terminals side by side, reach internal networks through jump hosts, transfer files, and inspect Linux server metrics from a single window.
+Termix is a desktop SSH client for Windows, macOS, and Linux. Manage hosts, work in split terminals side by side, reach internal networks through jump hosts, transfer files, and inspect Linux server metrics from a single window.
 
 [Releases & Changelog](https://github.com/Eilens/termix/releases) · [Quick Start](#quick-start) · [Backup & Migration](#backup--migration) · [Run from Source](#run-from-source) · [Testing](#testing)
 
@@ -21,9 +21,10 @@ Termix (formerly Termius Lite) is a desktop SSH client for Windows, macOS, and L
 
 | Feature | Usage |
 | --- | --- |
-| Split panes | Drag a session tab into the terminal area or use the split menu. Supports horizontal, vertical, and grid layouts. |
-| Broadcast input | Click **Broadcast** to send typing and paste to all connected sessions (or only visible panes when split). The button shows the target count. Disconnected or closing sessions cannot initiate broadcast. |
-| Reconnect | Keeps the tab and scrollback history on unexpected disconnects. Export logs first if you need to preserve output, then click **Reconnect**. One-time bastion sessions must be relaunched from the bastion host. |
+| Split panes & workspaces | Drag a session tab into the terminal area or use the split menu. Supports multiple isolated workspaces, resizable dividers (double-click to reset to 50/50), double-click pane badge to temporarily maximize, saved workspace templates, and one-click last-workspace restore on the **Hosts** page. |
+| Broadcast input | Click **Broadcast** to send typing and paste to visible panes when split (isolated to the active workspace), or all connected sessions after confirmation when not split. The button shows the target count. Disconnected or closing sessions cannot initiate broadcast. |
+| Reconnect | Keeps the tab and scrollback history on unexpected disconnects. Reconnecting inside a split replaces the dead pane in-place while preserving sibling panes and reusing the original display name. One-time bastion sessions must be relaunched from the bastion host. |
+| Tab & paste safety | Middle-click closes a tab, `Ctrl+Shift+T` reopens the last closed saved/local tab (up to 10), `Ctrl+wheel` zooms terminal font size, and pasting multi-line text previews lines for confirmation before sending. |
 | Find & export logs | **Find** supports case sensitivity with `Enter` / `Shift+Enter` to jump between matches. **Export** saves text still in the current buffer as a `.log` file in your Downloads folder. |
 | Keyword highlighting | **Highlight** marks error, warning, and success keywords as well as IPv4 addresses. Uses xterm.js decorations and skips cells that already have styling as well as the alternate screen. |
 | Server monitor | Open a Linux SSH session from the host list and click **Monitor**. Samples CPU, memory, root disk usage, load average, network throughput, and uptime every 3 seconds over the existing connection. CPU and network speed require two samples. |
@@ -39,7 +40,8 @@ The server monitor is off by default and requires the server to allow an extra S
 | `Ctrl+Shift+F` | Find in terminal output, or search hosts on other pages |
 | `Ctrl+1` to `Ctrl+5` | Switch to Hosts, SFTP, Keychain, Port Forwarding, Snippets |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Switch to next or previous session |
-| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection or paste |
+| `Ctrl+Shift+C` / `Ctrl+Shift+V` | Copy selection or paste (multi-line paste asks confirmation) |
+| `Ctrl+Shift+T` | Reopen the last closed saved/local tab |
 | `Ctrl+Shift+S` | Toggle the Snippets drawer |
 | `Ctrl+Shift+W` | Close the current session |
 | `Ctrl+,` | Open Settings (customize shortcuts, theme, font, and scrollback) |
@@ -56,9 +58,9 @@ Saved host connections, quick connect and its reconnect, SFTP, and local port fo
 
 ### SFTP
 
-The server must have the SFTP subsystem enabled. Select a host on the **SFTP** page and open the target directory to browse entries, preview the first 64 KiB of a file, create folders, rename items, download files, or delete files and empty directories.
+The server must have the SFTP subsystem enabled. You can use either the full **SFTP** page or the terminal sidebar (**Files** button in the terminal status bar, which automatically follows the active saved SSH session and remembers each host's last path). Both views let you browse entries, create folders, rename items, download files, delete files and empty directories, and **double-click files (or click Edit)** to edit UTF-8 text files up to 2 MiB inline with `Ctrl+S` atomic saves that preserve original permissions.
 
-- **Upload** using the upload button or by dragging files into the list. Maximum size is 64 MiB per file. Stale directory responses from previous hosts or paths are discarded when you switch context.
+- **Upload** using the upload button (supports multi-file selection) or by dragging files into the list. Maximum size is 64 MiB per file. Stale directory responses from previous hosts or paths are discarded when you switch context.
 - **Overwriting existing files** requires confirmation. Termix writes to a temporary file in the same directory, waits for server write and close acknowledgements, and then replaces the target. Overwriting an existing file requires the server to support `posix-rename@openssh.com`; otherwise the original file is kept and you are prompted to upload under a different name.
 - **Download** lets you pick a local folder and automatically chooses a unique filename on conflicts. On Linux, Termix tries `zenity` or `kdialog` first and falls back to the default Downloads folder if neither is available.
 
@@ -92,8 +94,6 @@ If master password encryption is enabled on the target device, unlock it before 
 | Windows | `%APPDATA%\com.termix.app\hosts.db` |
 | macOS | `~/Library/Application Support/com.termix.app/hosts.db` |
 | Linux | `$XDG_DATA_HOME/com.termix.app/hosts.db` (defaults to `~/.local/share/com.termix.app/hosts.db`) |
-
-If the new database does not exist on startup, Termix attempts to copy a legacy `hosts.db` from the sibling `com.termius.lite` directory.
 
 ## Bastion Hosts & CLI Launch
 

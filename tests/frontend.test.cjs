@@ -15,6 +15,7 @@ function fixture() {
       set innerHTML(value) { this.rows = []; this.html = value; },
       get innerHTML() { return this.html ?? this.textContent; },
       addEventListener(type, fn) { this[type] = fn; },
+      setAttribute() {},
       appendChild(row) { this.rows.push(row); },
       querySelector(key) {
         if (!children.has(key)) children.set(key, element());
@@ -35,7 +36,7 @@ function fixture() {
     document: { getElementById: $, createElement: element, querySelectorAll: () => [], addEventListener() {} },
     window: { __TAURI__: { core: { invoke }, event: { listen() {} } }, addEventListener() {} },
     requestAnimationFrame(fn) { frames.push(fn); return frames.length; },
-    cancelAnimationFrame() {}, setInterval: () => 1, clearInterval() {},
+    cancelAnimationFrame() {}, setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
     TextEncoder, btoa, console, navigator: { platform: 'Win32' },
   });
   vm.runInContext(main.slice(0, main.indexOf('loadSettings().then(')), ctx);
@@ -176,4 +177,502 @@ test('xterm decorations preserve split UTF-8, OSC and SGR output', async () => {
   assert.ok(decorations[0].marker.isDisposed);
   layer.dispose();
   term.dispose();
+});
+
+test('getDropZone detects top/bottom even near left tab edge on wide screens', () => {
+  const { ctx } = fixture();
+  const rect = { left: 0, top: 36, width: 2000, height: 640 };
+  assert.equal(ctx.getDropZone(rect, 200, 120), 'top');
+  assert.equal(ctx.getDropZone(rect, 200, 600), 'bottom');
+  assert.equal(ctx.getDropZone(rect, 200, 350), 'left');
+  assert.equal(ctx.getDropZone(rect, 1800, 350), 'right');
+});
+
+test('exitSplit keeps all sessions alive and restores standalone tabs', () => {
+  const { $, ctx, run } = fixture();
+  const removed = [];
+  $('workspace-tab').remove = () => removed.push('workspace-tab');
+  const mk = () => {
+    const tabCls = new Set(['in-workspace']);
+    return {
+      holder: { classList: { toggle() {}, add() {}, remove() {}, contains: () => false }, querySelector: () => null },
+      tabEl: { classList: { toggle() {}, add: c => tabCls.add(c), remove: c => tabCls.delete(c), contains: c => tabCls.has(c) } },
+      fit: { fit() {} },
+      term: { focus() {} },
+      name: 'host',
+    };
+  };
+  ctx.__mk = mk;
+  run("sessions.set('a', __mk()); sessions.set('b', __mk()); paneIds = ['a', 'b']; activeSessionId = 'b';");
+  ctx.exitSplit();
+  assert.deepEqual([...run('paneIds')], ['b']);
+  assert.equal(run('activeSessionId'), 'b');
+  assert.equal(run('sessions.size'), 2);
+  assert.deepEqual(removed, ['workspace-tab']);
+  assert.equal(run("sessions.get('a').tabEl.classList.contains('in-workspace')"), false);
+  assert.equal(run("sessions.get('b').tabEl.classList.contains('in-workspace')"), false);
+});
+
+test('3-pane split fills empty space with right or bottom full span', () => {
+  const { $, ctx, run } = fixture();
+  const stack = $('term-stack');
+  const sCls = new Set();
+  stack.classList = {
+    add: (...a) => a.forEach(c => sCls.add(c)),
+    remove: (...a) => a.forEach(c => sCls.delete(c)),
+    toggle: (c, f) => (f ? sCls.add(c) : sCls.delete(c)),
+    contains: c => sCls.has(c),
+  };
+  stack.appendChild = () => {};
+  const mk = () => {
+    const hCls = new Set();
+    const tCls = new Set();
+    return {
+      holder: {
+        classList: {
+          add: (...a) => a.forEach(c => hCls.add(c)),
+          remove: (...a) => a.forEach(c => hCls.delete(c)),
+          toggle: (c, f) => (f ? hCls.add(c) : hCls.delete(c)),
+          contains: c => hCls.has(c),
+        },
+        querySelector: () => null,
+      },
+      tabEl: { classList: { toggle() {}, add: c => tCls.add(c), remove: c => tCls.delete(c), contains: c => tCls.has(c) } },
+      fit: { fit() {} },
+      term: { focus() {} },
+      name: 'host',
+    };
+  };
+  ctx.__mk = mk;
+  $('workspace-tab').remove = () => {};
+  run("sessions.set('s2', __mk()); sessions.set('s3', __mk()); sessions.set('s1', __mk()); paneIds = ['s2', 's3', 's1']; activeSessionId = 's3'; splitDir = 'row'; applySplitLayout();");
+  assert.equal(stack.classList.contains('layout-grid-3'), true);
+  assert.equal(run("sessions.get('s2').holder.classList.contains('cell-c1r1')"), true);
+  assert.equal(run("sessions.get('s3').holder.classList.contains('cell-right-full')"), true);
+  assert.equal(run("sessions.get('s1').holder.classList.contains('cell-c1r2')"), true);
+
+  run("splitDir = 'col'; applySplitLayout();");
+  assert.equal(run("sessions.get('s2').holder.classList.contains('cell-c1r1')"), true);
+  assert.equal(run("sessions.get('s3').holder.classList.contains('cell-c2r1')"), true);
+  assert.equal(run("sessions.get('s1').holder.classList.contains('cell-bottom-full')"), true);
+
+  run("paneIds = ['s2', 's3']; applySplitLayout();");
+  assert.equal(stack.classList.contains('layout-grid-3'), false);
+  assert.equal(run("sessions.get('s3').holder.classList.contains('cell-right-full')"), false);
+  assert.equal(run("sessions.get('s3').holder.classList.contains('cell-c2r1')"), false);
+});
+
+test('detachFromSplit removes only one pane and keeps remaining panes split', () => {
+  const { $, ctx, run } = fixture();
+  const stack = $('term-stack');
+  stack.appendChild = () => {};
+  const mk = name => {
+    const hCls = new Set();
+    const tCls = new Set(['in-workspace']);
+    return {
+      name,
+      holder: {
+        classList: {
+          add: (...a) => a.forEach(c => hCls.add(c)),
+          remove: (...a) => a.forEach(c => hCls.delete(c)),
+          toggle: (c, f) => (f ? hCls.add(c) : hCls.delete(c)),
+          contains: c => hCls.has(c),
+        },
+        querySelector: () => null,
+      },
+      tabEl: {
+        classList: {
+          toggle: (c, f) => (f ? tCls.add(c) : tCls.delete(c)),
+          add: c => tCls.add(c),
+          remove: c => tCls.delete(c),
+          contains: c => tCls.has(c),
+        },
+      },
+      fit: { fit() {} },
+      term: { focus() {} },
+    };
+  };
+  ctx.__mk = mk;
+  $('workspace-tab').remove = () => {};
+  run("sessions.set('a', __mk('A')); sessions.set('b', __mk('B')); sessions.set('c', __mk('C')); paneIds = ['a', 'b', 'c']; activeSessionId = 'b';");
+  assert.equal(ctx.detachFromSplit('b'), true);
+  assert.deepEqual([...run('paneIds')], ['a', 'c']);
+  assert.equal(run('activeSessionId'), 'a');
+  assert.equal(run('sessions.size'), 3);
+  assert.equal(run("sessions.get('b').tabEl.classList.contains('in-workspace')"), false);
+  assert.equal(run("sessions.get('a').tabEl.classList.contains('in-workspace')"), true);
+});
+
+test('duplicate session names auto-number with (1), (2) and rename cleanly', () => {
+  const { ctx, run } = fixture();
+  assert.equal(ctx.nextUniqueSessionName('82.156.77.35'), '82.156.77.35');
+  run(`
+    function mkSess(name) {
+      const nameEl = { textContent: name };
+      const badgeEl = { textContent: name };
+      return {
+        name,
+        tabEl: { title: '', querySelector: s => (s === '.tab-name' ? nameEl : null) },
+        holder: { querySelector: s => (s === '.pane-badge-name' ? badgeEl : null) },
+      };
+    }
+    sessions.set('s1', mkSess('82.156.77.35'));
+  `);
+  assert.equal(ctx.nextUniqueSessionName('82.156.77.35'), '82.156.77.35 (1)');
+  run("sessions.set('s2', mkSess('82.156.77.35 (1)'));");
+  assert.equal(ctx.nextUniqueSessionName('82.156.77.35'), '82.156.77.35 (2)');
+  run("sessions.set('s3', mkSess('节点 (2)'));");
+  assert.equal(ctx.nextUniqueSessionName('节点 (2)'), '节点 (2) (1)');
+  run("sessions.delete('s2');");
+  assert.equal(ctx.nextUniqueSessionName('82.156.77.35'), '82.156.77.35 (1)');
+  assert.equal(ctx.renameSession('s1', '生产网关'), true);
+  assert.equal(run("sessions.get('s1').name"), '生产网关');
+  assert.equal(run("sessions.get('s1').tabEl.querySelector('.tab-name').textContent"), '生产网关');
+  assert.equal(run("sessions.get('s1').holder.querySelector('.pane-badge-name').textContent"), '生产网关');
+  assert.equal(ctx.nextUniqueSessionName('82.156.77.35'), '82.156.77.35');
+});
+
+test('inline tab rename reattaches tab-name before updating text', () => {
+  const { ctx, run } = fixture();
+  run(`
+    const nameEl = { textContent: '82.156.77.35 (1)' };
+    const badgeEl = { textContent: '82.156.77.35 (1)' };
+    let child = nameEl;
+    let madeInput = null;
+    const origCreate = document.createElement;
+    document.createElement = tag => {
+      if (tag !== 'input') return origCreate(tag);
+      const handlers = {};
+      madeInput = {
+        value: '',
+        addEventListener(t, fn) { handlers[t] = fn; },
+        replaceWith(next) { child = next; },
+        focus() {},
+        select() {},
+        trigger(t, ev) { handlers[t]?.(ev); },
+      };
+      return madeInput;
+    };
+    nameEl.replaceWith = next => { child = next; };
+    const tabEl = {
+      title: '',
+      classList: { contains: () => false },
+      querySelector: s => (s === '.tab-name' && child === nameEl ? nameEl : s === '.tab-rename-input' && child === madeInput ? madeInput : null),
+    };
+    sessions.set('s2', {
+      name: '82.156.77.35 (1)',
+      tabEl,
+      holder: { querySelector: s => (s === '.pane-badge-name' ? badgeEl : null) },
+    });
+    startInlineRenameSession('s2');
+    madeInput.value = '111111222';
+    madeInput.trigger('keydown', { key: 'Enter', preventDefault() {}, stopPropagation() {} });
+    globalThis.__renamed = {
+      sessName: sessions.get('s2').name,
+      tabText: child.textContent,
+      badgeText: badgeEl.textContent,
+    };
+  `);
+  assert.deepEqual({ ...run('globalThis.__renamed') }, {
+    sessName: '111111222',
+    tabText: '111111222',
+    badgeText: '111111222',
+  });
+});
+
+test('getLatestHost returns updated host record and blocks deleted host duplicate', async () => {
+  const { ctx, run } = fixture();
+  run("allHosts = [{ id: 7, hostname: 'new.example', port: 2222, username: 'ops', auth_type: 'key' }];");
+  assert.equal(ctx.getLatestHost(7).port, 2222);
+  assert.equal(ctx.getLatestHost(99), null);
+  run("sessions.set('del', { name: 'Old', meta: { kind: 'saved', host: { id: 99, hostname: 'gone' } } });");
+  const dup = await ctx.duplicateSession('del');
+  assert.equal(dup, null);
+});
+
+test('pendingConnects isolates concurrent connects and unlocks host on cancel', () => {
+  const { ctx, run } = fixture();
+  run(`
+    const t1 = { classList: { remove() {}, add() {}, contains: () => false }, remove() {} };
+    const t2 = { classList: { remove() {}, add() {}, contains: () => false }, remove() {} };
+    pendingConnects.set('c1', { connId: 'c1', displayName: 'WebA', state: 'connecting', cancelled: false, tabEl: t1, hostId: 1 });
+    pendingConnects.set('c2', { connId: 'c2', displayName: 'WebA (1)', state: 'connecting', cancelled: false, tabEl: t2, hostId: 2 });
+  `);
+  assert.equal(ctx.nextUniqueSessionName('WebA'), 'WebA (2)');
+  run("connectingHosts.set(1, { connId: 'c1' });");
+  run("const e1 = pendingConnects.get('c1'); e1.cancelled = true; if (connectingHosts.get(e1.hostId)?.connId === 'c1') connectingHosts.delete(e1.hostId); removePendingEntry('c1');");
+  assert.equal(run('connectingHosts.has(1)'), false);
+  assert.equal(run('pendingConnects.has("c2")'), true);
+});
+
+test('quick session with cleared password cannot duplicate after vault lock', async () => {
+  const { ctx, run } = fixture();
+  run("sessions.set('q1', { name: 'Quick', meta: { kind: 'quick', host: '10.0.0.9', port: 22, username: 'root', auth: { type: 'password', password: '' } } });");
+  assert.equal(await ctx.duplicateSession('q1'), null);
+});
+
+test('multiple workspaces stay isolated when switching to standalone tabs and back', () => {
+  const { $, ctx, run } = fixture();
+  const stack = $('term-stack');
+  const sCls = new Set();
+  stack.classList = {
+    add: (...a) => a.forEach(c => sCls.add(c)),
+    remove: (...a) => a.forEach(c => sCls.delete(c)),
+    toggle: (c, f) => (f ? sCls.add(c) : sCls.delete(c)),
+    contains: c => sCls.has(c),
+  };
+  stack.appendChild = () => {};
+  const mk = name => {
+    const hCls = new Set();
+    const tCls = new Set();
+    return {
+      name,
+      holder: {
+        classList: {
+          add: (...a) => a.forEach(c => hCls.add(c)),
+          remove: (...a) => a.forEach(c => hCls.delete(c)),
+          toggle: (c, f) => (f ? hCls.add(c) : hCls.delete(c)),
+          contains: c => hCls.has(c),
+        },
+        querySelector: () => null,
+      },
+      tabEl: {
+        classList: {
+          toggle: (c, f) => (f ? tCls.add(c) : tCls.delete(c)),
+          add: c => tCls.add(c),
+          remove: c => tCls.delete(c),
+          contains: c => tCls.has(c),
+        },
+      },
+      fit: { fit() {} },
+      term: { focus() {} },
+    };
+  };
+  ctx.__mk = mk;
+  $('workspace-tab').remove = () => {};
+  run(`
+    for (const id of ['a', 'b', 'c', 'd', 'e']) sessions.set(id, __mk(id));
+    paneIds = ['a', 'b']; activeSessionId = 'a'; workspaceName = 'Prod'; splitDir = 'row'; colRatio = 0.65;
+    applySplitLayout();
+    globalThis.__ws1 = activeWorkspaceId;
+    workspaces.push({ id: 'ws-test', name: 'Test', paneIds: ['c', 'd'], splitDir: 'col', colRatio: 0.5, rowRatio: 0.35, maximizedId: null });
+    activateSession('e');
+  `);
+  assert.equal(run('activeWorkspaceId'), null);
+  assert.deepEqual([...run('paneIds')], ['e']);
+  assert.equal(run('workspaces.length'), 2);
+  assert.equal(run("sessions.get('a').tabEl.classList.contains('in-workspace')"), true);
+  assert.equal(run("sessions.get('e').tabEl.classList.contains('in-workspace')"), false);
+
+  run("activateWorkspace('ws-test');");
+  assert.equal(run('workspaceName'), 'Test');
+  assert.equal(run('splitDir'), 'col');
+  assert.equal(run('rowRatio'), 0.35);
+  assert.deepEqual([...run('paneIds')], ['c', 'd']);
+
+  run("activateWorkspace(globalThis.__ws1);");
+  assert.equal(run('workspaceName'), 'Prod');
+  assert.equal(run('splitDir'), 'row');
+  assert.equal(run('colRatio'), 0.65);
+  assert.deepEqual([...run('paneIds')], ['a', 'b']);
+
+  // Dissolving one workspace does not disturb the other
+  run("exitSplit(null, 'ws-test');");
+  assert.equal(run('workspaces.length'), 1);
+  assert.deepEqual([...run('paneIds')], ['a', 'b']);
+});
+
+test('pane maximize toggles cleanly and split ratios apply and reset', () => {
+  const { $, ctx, run } = fixture();
+  const stack = $('term-stack');
+  const sCls = new Set();
+  stack.classList = {
+    add: (...a) => a.forEach(c => sCls.add(c)),
+    remove: (...a) => a.forEach(c => sCls.delete(c)),
+    toggle: (c, f) => (f ? sCls.add(c) : sCls.delete(c)),
+    contains: c => sCls.has(c),
+  };
+  stack.appendChild = () => {};
+  const mk = name => {
+    const hCls = new Set();
+    const maxBtn = { textContent: '', title: '' };
+    return {
+      name,
+      holder: {
+        classList: {
+          add: (...a) => a.forEach(c => hCls.add(c)),
+          remove: (...a) => a.forEach(c => hCls.delete(c)),
+          toggle: (c, f) => (f ? hCls.add(c) : hCls.delete(c)),
+          contains: c => hCls.has(c),
+        },
+        querySelector: s => (s === '.pane-badge-max' ? maxBtn : null),
+      },
+      tabEl: { classList: { toggle() {}, add() {}, remove() {}, contains: () => false } },
+      fit: { fit() {} },
+      term: { focus() {} },
+    };
+  };
+  ctx.__mk = mk;
+  $('workspace-tab').remove = () => {};
+  run("sessions.set('a', __mk('A')); sessions.set('b', __mk('B')); paneIds = ['a', 'b']; activeSessionId = 'a'; splitDir = 'row'; colRatio = 0.7; applySplitLayout();");
+  assert.equal(stack.style.gridTemplateColumns, 'minmax(120px, 0.7fr) minmax(120px, 0.3fr)');
+  assert.equal(ctx.clampSplitRatio(0.01), 0.18);
+  assert.equal(ctx.clampSplitRatio(0.99), 0.82);
+
+  assert.equal(ctx.toggleMaximizePane('b'), true);
+  assert.equal(stack.classList.contains('has-maximized'), true);
+  assert.equal(run("sessions.get('b').holder.classList.contains('maximized')"), true);
+  assert.equal(run("sessions.get('b').holder.querySelector('.pane-badge-max').textContent"), '⤡');
+  assert.equal(stack.style.gridTemplateColumns, '');
+
+  assert.equal(ctx.toggleMaximizePane('b'), false);
+  assert.equal(stack.classList.contains('has-maximized'), false);
+  assert.equal(stack.style.gridTemplateColumns, 'minmax(120px, 0.7fr) minmax(120px, 0.3fr)');
+
+  ctx.resetSplitRatios();
+  assert.equal(run('colRatio'), 0.5);
+  assert.equal(run('rowRatio'), 0.5);
+  assert.equal(stack.style.gridTemplateColumns, 'minmax(120px, 0.5fr) minmax(120px, 0.5fr)');
+});
+
+test('workspace templates serialize without plaintext passwords and save/delete cleanly', () => {
+  const { ctx, pending, run } = fixture();
+  run(`
+    sessions.set('s1', { name: 'Web', meta: { kind: 'saved', host: { id: 10 } } });
+    sessions.set('s2', { name: 'Local', meta: { kind: 'local', shell: 'powershell' } });
+    sessions.set('s3', { name: 'Quick', meta: { kind: 'quick', host: '10.0.0.1', auth: { type: 'password', password: 'SECRET' } } });
+    paneIds = ['s1', 's2', 's3'];
+    splitDir = 'col';
+    colRatio = 0.6;
+    rowRatio = 0.4;
+  `);
+  const tpl = ctx.saveWorkspaceTemplate('DevStack');
+  assert.ok(tpl);
+  assert.equal(tpl.panes.length, 2);
+  assert.equal(JSON.stringify(tpl).includes('SECRET'), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(tpl.panes)), [
+    { kind: 'saved', hostId: 10, label: 'Web' },
+    { kind: 'local', shell: 'powershell', label: 'Local' },
+  ]);
+  const saveCall = pending.find(p => p.cmd === 'settings_set' && p.args.key === 'workspaceTemplates');
+  assert.ok(saveCall);
+  ctx.deleteWorkspaceTemplate(tpl.id);
+  assert.equal(run('savedWorkspaceTemplates.length'), 0);
+});
+
+test('broadcast inside a workspace does not send to another workspace panes', () => {
+  const { ctx, pending, run } = fixture();
+  run(`
+    broadcastEnabled = true;
+    for (const id of ['a', 'b', 'c', 'd']) sessions.set(id, { name: id });
+    workspaces.push({ id: 'w1', name: 'W1', paneIds: ['a', 'b'], splitDir: 'row', colRatio: 0.5, rowRatio: 0.5, maximizedId: null });
+    workspaces.push({ id: 'w2', name: 'W2', paneIds: ['c', 'd'], splitDir: 'row', colRatio: 0.5, rowRatio: 0.5, maximizedId: null });
+    activeWorkspaceId = 'w1';
+    paneIds = ['a', 'b'];
+  `);
+  ctx.sendTerminalInput('a', 'ls');
+  assert.deepEqual(pending.map(p => p.args.id), ['a', 'b']);
+});
+
+test('closedSessionHistory records only saved/local sessions and caps at 10', () => {
+  const { ctx, run } = fixture();
+  run(`
+    recordClosedSession({ name: 'q', meta: { kind: 'quick', auth: { type: 'password', password: 'x' } } });
+    recordClosedSession({ name: 'b', meta: { kind: 'bastion' } });
+    for (let i = 1; i <= 12; i++) recordClosedSession({ name: 'H' + i, customName: true, meta: { kind: 'saved', host: { id: i } } });
+  `);
+  assert.equal(run('closedSessionHistory.length'), 10);
+  assert.equal(run('closedSessionHistory[0].hostId'), 3);
+  assert.equal(run('closedSessionHistory[9].hostId'), 12);
+});
+
+test('sidebar SFTP rejects non-saved hosts and ignores late listings across hosts', async () => {
+  const { $, ctx, pending, run } = fixture();
+  run(`
+    allHosts = [
+      { id: 1, label: 'Web', hostname: '10.0.0.1', username: 'root', port: 22 },
+      { id: 2, label: 'DB', hostname: '10.0.0.2', username: 'root', port: 22 },
+    ];
+    sessions.set('s1', { name: 'Web', meta: { kind: 'saved', host: allHosts[0] } });
+    sessions.set('s2', { name: 'DB', meta: { kind: 'saved', host: allHosts[1] } });
+    sessions.set('loc', { name: 'Local', meta: { kind: 'local' } });
+    sessions.set('bast', { name: 'Bast', meta: { kind: 'saved', host: allHosts[0], interactiveOnly: true } });
+    activeSessionId = 'loc';
+  `);
+  assert.equal(ctx.getActiveSftpHost(), null);
+  run("activeSessionId = 'bast';");
+  assert.equal(ctx.getActiveSftpHost(), null);
+  run("activeSessionId = 's1';");
+  assert.equal(ctx.getActiveSftpHost().id, 1);
+
+  const loadA = ctx.tsSftpLoadDir('/etc');
+  run("activeSessionId = 's2';");
+  const loadB = ctx.tsSftpLoadDir('/var');
+  pending[1].resolve({ path: '/var', entries: [{ name: 'log', is_dir: true, size: 0, perm: 'drwxr-xr-x' }] });
+  await loadB;
+  pending[0].resolve({ path: '/etc', entries: [{ name: 'passwd', is_dir: false, size: 10, perm: '-rw-r--r--' }] });
+  await loadA;
+  assert.equal(run('tsSftpDirectory.hostId'), 2);
+  assert.equal(run('tsSftpDirectory.path'), '/var');
+  assert.equal($('ts-sftp-path').value, '/var');
+  assert.deepEqual([...run('tsSftpEntries.map(e => e.name)')], ['log']);
+});
+
+test('remote editor tracks dirty state, saves atomically, and guards stale loads', async () => {
+  const { $, ctx, pending, run } = fixture();
+  // 1. New file saves with overwrite=false, then becomes overwrite=true on second save
+  await ctx.openRemoteEditor({ hostId: 7, hostLabel: 'Prod', path: '/etc/demo.conf', isNew: true });
+  $('editor-textarea').value = 'port=8080\n';
+  $('editor-textarea').input();
+  assert.equal(run('editorState.dirty'), true);
+  const save1 = ctx.saveRemoteEditor();
+  assert.equal(pending[0].cmd, 'sftp_save_text');
+  assert.equal(pending[0].args.overwrite, false);
+  pending[0].resolve('/etc/demo.conf');
+  assert.equal(await save1, true);
+  assert.equal(run('editorState.dirty'), false);
+  assert.equal(run('editorState.isNew'), false);
+
+  // Confirm closing with unsaved changes
+  $('editor-textarea').value = 'port=9090\n';
+  $('editor-textarea').input();
+  run('showConfirm = async () => false;');
+  assert.equal(await ctx.closeRemoteEditor(), false);
+  assert.equal(run('editorState.open'), true);
+
+  // Second save overwrites
+  const save2 = ctx.saveRemoteEditor();
+  assert.equal(pending[1].args.overwrite, true);
+  pending[1].resolve('/etc/demo.conf');
+  await save2;
+
+  // Stale load after close cannot overwrite closed editor
+  const readPromise = ctx.openRemoteEditor({ hostId: 7, hostLabel: 'Prod', path: '/etc/slow.conf' });
+  await ctx.closeRemoteEditor(true);
+  pending[2].resolve({ path: '/etc/slow.conf', content: 'stale', size: 5, perm: '-rw-r--r--', is_crlf: false });
+  assert.equal(await readPromise, false);
+  assert.equal(run('editorState.open'), false);
+});
+
+test('multi-line paste requires confirmation while single-line pastes directly', async () => {
+  const { ctx, pending, run } = fixture();
+  run("sessions.set('a', { name: 'A' }); activeSessionId = 'a';");
+  let confirms = 0;
+  run('showConfirm = async () => { globalThis.__confirms++; return false; }; globalThis.__confirms = 0;');
+
+  // Single-line sends immediately without confirmation
+  assert.equal(await ctx.pasteTextToTerminal('a', 'ls -la'), true);
+  assert.equal(run('globalThis.__confirms'), 0);
+  assert.equal(pending.length, 1);
+
+  // Multi-line blocked when user cancels
+  assert.equal(await ctx.pasteTextToTerminal('a', 'echo 1\necho 2'), false);
+  assert.equal(run('globalThis.__confirms'), 1);
+  assert.equal(pending.length, 1);
+
+  // Multi-line sent when user confirms
+  run('showConfirm = async () => { globalThis.__confirms++; return true; };');
+  assert.equal(await ctx.pasteTextToTerminal('a', 'echo 1\necho 2'), true);
+  assert.equal(run('globalThis.__confirms'), 2);
+  assert.equal(pending.length, 2);
 });
