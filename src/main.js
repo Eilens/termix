@@ -185,6 +185,8 @@ let allHosts = [];
 let allGroups = [];
 let selectedHostId = null;
 let activeGroupFilter = null;
+let filterStarredOnly = false;
+let hostMeta = {}; // { [hostId]: { starred?: boolean, tag?: string, color?: string } }
 let hostSortMode = 'group';
 let hostViewMode = 'grid';
 
@@ -2107,6 +2109,7 @@ async function establishConnect(promiseOrFactory, name, meta = null, opts = {}) 
     pendingConnects.delete(connId);
     const sess = { name: displayName, baseName, customName: !!opts.customName, ...dom, meta };
     sessions.set(id, sess);
+    applySessionEnvStyle(sess);
 
     // 若为分屏内原位重连，保留原有分屏布局，避免收起其他在线窗格
     if (!opts.preserveSplit) {
@@ -2645,23 +2648,30 @@ function renderHostsView() {
 
   // 过滤 + 排序
   let list = allHosts.filter(h => {
+    const hm = getHostMeta(h.id);
+    if (filterStarredOnly && !hm.starred) return false;
     if (activeGroupFilter && (h.group_name || '默认') !== activeGroupFilter) return false;
     if (q) {
-      const text = `${h.label || ''} ${h.hostname} ${h.username} ${h.group_name || ''}`.toLowerCase();
+      const text = `${h.label || ''} ${h.hostname} ${h.username} ${h.group_name || ''} ${hm.tag || ''}`.toLowerCase();
       return text.includes(q);
     }
     return true;
   });
+  const starCmp = (a, b) => Number(!!getHostMeta(b.id).starred) - Number(!!getHostMeta(a.id).starred);
   if (hostSortMode === 'name') {
-    list.sort((a, b) => (a.label || a.hostname).localeCompare(b.label || b.hostname));
+    list.sort((a, b) => starCmp(a, b) || (a.label || a.hostname).localeCompare(b.label || b.hostname));
   } else if (hostSortMode === 'recent') {
-    list.sort((a, b) => (b.last_connected_at || 0) - (a.last_connected_at || 0));
+    list.sort((a, b) => starCmp(a, b) || (b.last_connected_at || 0) - (a.last_connected_at || 0));
   } else {
-    list.sort((a, b) => (a.group_name || '').localeCompare(b.group_name || '') || (a.label || a.hostname).localeCompare(b.label || b.hostname));
+    list.sort((a, b) => starCmp(a, b) || (a.group_name || '').localeCompare(b.group_name || '') || (a.label || a.hostname).localeCompare(b.label || b.hostname));
   }
 
   $('host-count').textContent = `${allHosts.length} total`;
-  $('hosts-meta').textContent = activeGroupFilter ? `${activeGroupFilter} · ${list.length} hosts` : `${list.length} hosts`;
+  const parts = [];
+  if (filterStarredOnly) parts.push('收藏');
+  if (activeGroupFilter) parts.push(activeGroupFilter);
+  parts.push(`${list.length} hosts`);
+  $('hosts-meta').textContent = parts.join(' · ');
   if (!list.length) {
     hostGrid.innerHTML = '<div class="empty-state"><div class="big">⌘</div>没有匹配的主机，点击「New host」或在搜索栏输入地址快速连接</div>';
     return;
@@ -2702,6 +2712,16 @@ function showHostCtxMenu(e, h) {
       label: 'SFTP',
       icon: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
       action: () => { sftpSelectedHostId = h.id; switchView('sftp'); },
+    },
+    {
+      label: getHostMeta(h.id).starred ? '取消收藏' : '星标收藏',
+      icon: '★',
+      action: () => toggleHostStar(h.id),
+    },
+    {
+      label: '标记环境 / 标签…',
+      icon: '●',
+      action: () => openHostTagModal(h),
     },
     {
       label: 'Edit Host Details',
@@ -2780,20 +2800,107 @@ document.addEventListener('click', e => {
   }
 });
 
+function getHostMeta(hostId) {
+  if (hostId == null || !hostMeta || typeof hostMeta !== 'object') return {};
+  return hostMeta[String(hostId)] || {};
+}
+
+function setHostMeta(hostId, patch) {
+  if (hostId == null) return;
+  const key = String(hostId);
+  const next = { ...(hostMeta[key] || {}), ...patch };
+  if (!next.starred) delete next.starred;
+  if (!next.tag) { delete next.tag; delete next.color; }
+  if (Object.keys(next).length) hostMeta[key] = next;
+  else delete hostMeta[key];
+  saveSetting('hostMeta', hostMeta);
+  sessions.forEach(s => {
+    if (s.meta?.kind === 'saved' && s.meta?.host?.id === hostId) applySessionEnvStyle(s);
+  });
+}
+
+function applySessionEnvStyle(sess) {
+  if (!sess || sess.meta?.kind !== 'saved' || !sess.meta?.host?.id) return;
+  const hm = getHostMeta(sess.meta.host.id);
+  const color = hm.color || '';
+  const tag = hm.tag || '';
+  if (sess.tabEl) {
+    sess.tabEl.classList?.toggle?.('has-env', !!color);
+    if (sess.tabEl.style?.setProperty) {
+      if (color) sess.tabEl.style.setProperty('--env-color', color);
+      else sess.tabEl.style.removeProperty('--env-color');
+    }
+    sess.tabEl.title = `${tag ? `[${tag}] ` : ''}${sess.name}（右键重命名，双击复制会话）`;
+  }
+  const badge = sess.holder?.querySelector?.('.pane-badge');
+  if (badge && badge.style?.setProperty) {
+    if (color) badge.style.setProperty('--env-color', color);
+    else badge.style.removeProperty('--env-color');
+    badge.style.borderColor = color || '';
+  }
+}
+
+function toggleHostStar(hostId) {
+  const cur = getHostMeta(hostId);
+  setHostMeta(hostId, { starred: !cur.starred });
+  renderHostsView();
+}
+
+function openHostTagModal(h) {
+  const cur = getHostMeta(h.id);
+  const presets = [
+    ['生产', '#ef4444'],
+    ['预发', '#f59e0b'],
+    ['测试', '#3b82f6'],
+    ['开发', '#22c55e'],
+  ];
+  openSubModal(
+    `环境标签 · ${h.label || h.hostname}`,
+    `<div class="env-preset-row">` +
+    presets.map(([t, c]) => `<button type="button" class="env-swatch-btn" data-tag="${t}" data-color="${c}"><span class="env-dot" style="background:${c}"></span>${t}</button>`).join('') +
+    `<button type="button" class="env-swatch-btn" data-tag="" data-color="">清除标签</button>` +
+    `</div>` +
+    `<label>标签文字<input id="env-tag-input" type="text" maxlength="12" placeholder="如：生产 / 核心库" value="${escapeHtml(cur.tag || '')}"></label>` +
+    `<label>标识颜色<input id="env-color-input" type="color" value="${escapeHtml(cur.color || '#ef4444')}"></label>`,
+    '保存',
+    () => {
+      const tag = ($('env-tag-input')?.value || '').trim();
+      const color = tag ? ($('env-color-input')?.value || '#ef4444') : '';
+      setHostMeta(h.id, { tag, color });
+      closeSubModal();
+      renderHostsView();
+      showToast(tag ? `已标记「${tag}」` : '已清除环境标签', 'info');
+    }
+  );
+  setTimeout(() => {
+    document.querySelectorAll('.env-swatch-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        if ($('env-tag-input')) $('env-tag-input').value = btn.dataset.tag || '';
+        if ($('env-color-input') && btn.dataset.color) $('env-color-input').value = btn.dataset.color;
+      });
+    });
+    $('env-tag-input')?.focus();
+  }, 30);
+}
+
 function makeHostCard(h, isRecent) {
   const card = document.createElement('div');
-  card.className = 'host-card' + (selectedHostId === h.id ? ' selected' : '');
+  const hm = getHostMeta(h.id);
+  card.className = 'host-card' + (selectedHostId === h.id ? ' selected' : '') + (hm.color ? ' has-env' : '');
+  if (hm.color && card.style?.setProperty) card.style.setProperty('--env-color', hm.color);
   card.dataset.hostId = String(h.id);
   const ic = pickHostIcon(h);
   const when = isRecent && h.last_connected_at ? `<div class="connect-when">✓ ${timeAgo(h.last_connected_at)}连接</div>` : '';
+  const tagHtml = hm.tag ? `<span class="env-tag-pill" style="--env-color:${escapeHtml(hm.color || '#ef4444')}">${escapeHtml(hm.tag)}</span>` : '';
   card.innerHTML =
     `<div class="card-icon-block ${ic.cls}">${ic.svg}</div>` +
     '<div class="card-main">' +
-    `<h3>${escapeHtml(h.label || h.hostname)}</h3>` +
+    `<h3>${escapeHtml(h.label || h.hostname)}${tagHtml}</h3>` +
     `<p>ssh, ${escapeHtml(h.username)}${h.port !== 22 ? ':' + h.port : ''}${h.auth_type === 'key' ? ' · key' : ''}</p>` +
     when +
     '</div>' +
     '<div class="card-actions">' +
+    `<button class="card-star-btn act-star${hm.starred ? ' starred' : ''}" title="${hm.starred ? '取消收藏' : '星标收藏'}">${hm.starred ? '★' : '☆'}</button>` +
     '<button class="card-edit-btn act-edit" title="编辑主机 (E)"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg></button>' +
     '</div>';
 
@@ -2810,6 +2917,10 @@ function makeHostCard(h, isRecent) {
     connectSavedHost(h);
   });
   card.addEventListener('contextmenu', e => showHostCtxMenu(e, h));
+  card.querySelector('.act-star')?.addEventListener('click', e => {
+    e.stopPropagation();
+    toggleHostStar(h.id);
+  });
   card.querySelector('.act-edit').addEventListener('click', e => {
     e.stopPropagation();
     hideHostCtxMenu();
@@ -2818,6 +2929,12 @@ function makeHostCard(h, isRecent) {
   });
   return card;
 }
+
+$('btn-filter-starred')?.addEventListener('click', () => {
+  filterStarredOnly = !filterStarredOnly;
+  $('btn-filter-starred')?.classList.toggle('active', filterStarredOnly);
+  renderHostsView();
+});
 
 $('btn-clear-filter').addEventListener('click', () => {
   activeGroupFilter = null;
@@ -4617,6 +4734,12 @@ async function loadSettings() {
     if (all.qcVisible != null) qcVisible = all.qcVisible !== 'false';
     if (all.tsOpen != null) tsOpen = all.tsOpen === 'true';
     if (all.tsActiveTab) tsActiveTab = all.tsActiveTab;
+    if (all.hostMeta) {
+      try {
+        const parsed = JSON.parse(all.hostMeta);
+        if (parsed && typeof parsed === 'object') hostMeta = parsed;
+      } catch (e) {}
+    }
     if (all.sidebarWidth) {
       const w = parseInt(all.sidebarWidth, 10);
       if (Number.isFinite(w)) sidebarWidth = Math.max(220, Math.min(560, w));
@@ -6443,10 +6566,12 @@ function buildPaletteItems(query = '') {
 
   // 已保存主机
   allHosts.forEach(h => {
+    const hm = getHostMeta(h.id);
+    const addr = `${h.username}@${h.hostname}:${h.port || 22}`;
     push({
-      kindLabel: '主机',
+      kindLabel: hm.starred ? '★ 主机' : '主机',
       title: h.label || `${h.username}@${h.hostname}`,
-      sub: `${h.username}@${h.hostname}:${h.port || 22}`,
+      sub: hm.tag ? `[${hm.tag}] ${addr}` : addr,
       action: () => connectSavedHost(h),
     });
   });

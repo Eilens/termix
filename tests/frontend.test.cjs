@@ -783,3 +783,28 @@ test('permStrToOctal parses unix modes and findTextOffsets finds matches accurat
   const cs = ctx.findTextOffsets('Nginx nginx NGINX', 'nginx', true);
   assert.deepEqual(JSON.parse(JSON.stringify(cs)), [{ start: 6, end: 11 }]);
 });
+
+test('hostMeta persists stars and environment tags and styles active session tabs', () => {
+  const { ctx, pending, run } = fixture();
+  run(`
+    const props = {};
+    const tabCls = new Set();
+    const tabEl = {
+      title: '',
+      classList: { toggle: (c, f) => (f ? tabCls.add(c) : tabCls.delete(c)), contains: c => tabCls.has(c) },
+      style: { setProperty: (k, v) => { props[k] = v; }, removeProperty: k => { delete props[k]; } },
+    };
+    globalThis.__props = props;
+    sessions.set('s1', { name: 'Prod-1', meta: { kind: 'saved', host: { id: 42 } }, tabEl, holder: { querySelector: () => null } });
+    setHostMeta(42, { starred: true, tag: '生产', color: '#ef4444' });
+  `);
+  assert.equal(run('getHostMeta(42).starred'), true);
+  assert.equal(run('getHostMeta(42).tag'), '生产');
+  assert.equal(run('globalThis.__props["--env-color"]'), '#ef4444');
+  assert.equal(run("sessions.get('s1').tabEl.classList.contains('has-env')"), true);
+  assert.ok(pending.some(p => p.cmd === 'settings_set' && p.args.key === 'hostMeta'));
+
+  run('setHostMeta(42, { starred: false, tag: "" });');
+  assert.equal(run('Object.keys(getHostMeta(42)).length'), 0);
+  assert.equal(run("sessions.get('s1').tabEl.classList.contains('has-env')"), false);
+});

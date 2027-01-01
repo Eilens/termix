@@ -1480,9 +1480,34 @@ body {
   outline-offset: -3px;
   background: color-mix(in srgb, var(--accent) 8%, var(--bg-card));
 }
-#btn-term-sftp.active, #btn-term-history.active, #btn-term-batch.active, #btn-term-monitor.active, #btn-term-highlight.active {
+#btn-term-sftp.active, #btn-term-history.active, #btn-term-batch.active, #btn-term-monitor.active, #btn-term-highlight.active, #btn-filter-starred.active {
   background: var(--accent); border-color: var(--accent); color: #fff;
 }
+#btn-filter-starred.active { background: #d97706; border-color: #f59e0b; color: #fff; }
+.card-star-btn {
+  width: 24px; height: 24px; padding: 0; border: none; border-radius: 5px;
+  background: none; color: var(--text-muted); font-size: 14px; line-height: 1;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  opacity: .55; transition: opacity .12s, color .12s, background .12s;
+}
+.card-star-btn:hover { opacity: 1; background: var(--bg-input); color: #fbbf24; }
+.card-star-btn.starred { opacity: 1; color: #fbbf24; }
+.host-card.has-env { border-left: 3px solid var(--env-color, var(--accent)); }
+.env-tag-pill {
+  display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 600; line-height: 16px; vertical-align: middle;
+  color: #fff; background: var(--env-color, var(--accent));
+}
+.session-tab.has-env { border-top: 2px solid var(--env-color, var(--accent)); }
+.env-preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; }
+.env-swatch-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 9px; border-radius: 6px; font-size: 11.5px;
+  background: var(--bg-input); border: 1px solid var(--border-strong);
+  color: var(--text); cursor: pointer;
+}
+.env-swatch-btn:hover { border-color: var(--accent); color: var(--text-strong); }
+.env-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 .ts-follow-btn.active {
   border-color: var(--accent); color: var(--accent);
   background: color-mix(in srgb, var(--accent) 16%, var(--bg-card));
