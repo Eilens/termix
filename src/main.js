@@ -2382,11 +2382,11 @@ async function refreshQuickCmdBar() {
     b.textContent = sn.label;
     b.title = `${sn.command}\n\n左键：执行（自动回车）\n右键：仅填入不回车`;
     b.addEventListener('click', () => {
-      sendToActiveTerminal(sn.command + '\n');
+      runSnippetWithVars(sn.command, { exec: true, title: sn.label });
     });
     b.addEventListener('contextmenu', e => {
       e.preventDefault();
-      sendToActiveTerminal(sn.command);
+      runSnippetWithVars(sn.command, { exec: false, title: sn.label });
     });
     listEl.appendChild(b);
   });
@@ -2445,7 +2445,7 @@ $('btn-term-snippets').addEventListener('click', async () => {
         b.className = 'drawer-item';
         b.innerHTML = `<div class="dn">${escapeHtml(s.label)}</div><div class="dc">${escapeHtml(s.command)}</div>`;
         b.addEventListener('click', () => {
-          sendToActiveTerminal(s.command + '\n');
+          runSnippetWithVars(s.command, { exec: true, title: s.label });
           drawer.hidden = true;
         });
         list.appendChild(b);
@@ -2457,6 +2457,83 @@ $('btn-term-snippets').addEventListener('click', async () => {
   drawer.hidden = false;
 });
 $('btn-close-drawer').addEventListener('click', () => { $('snippet-drawer').hidden = true; });
+
+const SNIPPET_VAR_RE = /\{\{\s*([a-zA-Z0-9_\u4e00-\u9fa5-]+)(?::([^}]*))?\s*\}\}/g;
+const snippetVarCache = new Map();
+
+function extractSnippetVars(template) {
+  const seen = new Set();
+  const vars = [];
+  for (const m of String(template || '').matchAll(SNIPPET_VAR_RE)) {
+    const name = m[1];
+    if (!seen.has(name)) {
+      seen.add(name);
+      vars.push({ name, defaultValue: m[2] != null ? m[2] : '' });
+    }
+  }
+  return vars;
+}
+
+function applySnippetVars(template, values = {}) {
+  return String(template || '').replace(SNIPPET_VAR_RE, (_, name, defVal) => {
+    const v = values[name];
+    return v != null ? String(v) : (defVal != null ? String(defVal) : '');
+  });
+}
+
+function runSnippetWithVars(rawCommand, { exec = true, title = '' } = {}) {
+  if (!activeSessionId || !sessions.has(activeSessionId) || sessions.get(activeSessionId).disconnected) {
+    showToast('当前没有活动终端会话');
+    return false;
+  }
+  const vars = extractSnippetVars(rawCommand);
+  if (!vars.length) {
+    return sendToActiveTerminal(exec ? rawCommand + '\n' : rawCommand);
+  }
+  const fieldsHtml = vars.map((v, i) => {
+    const initVal = snippetVarCache.has(v.name) ? snippetVarCache.get(v.name) : v.defaultValue;
+    return `<label>${escapeHtml(v.name)}<input class="sn-var-input mono" data-var="${escapeHtml(v.name)}" data-idx="${i}" type="text" value="${escapeHtml(initVal)}" placeholder="${escapeHtml(v.defaultValue || `输入 ${v.name}`)}"></label>`;
+  }).join('');
+  const readVals = () => {
+    const vals = {};
+    document.querySelectorAll('.sn-var-input').forEach(inp => {
+      vals[inp.dataset.var] = inp.value;
+    });
+    return vals;
+  };
+  openSubModal(
+    `参数化命令${title ? ' · ' + title : ''}`,
+    fieldsHtml +
+    `<div style="font-size:11px;color:var(--text-muted);margin:8px 0 4px">命令预览</div>` +
+    `<pre id="sn-var-preview" class="mono" style="margin:0;padding:8px 10px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border-strong);color:var(--text-strong);font-size:11.5px;white-space:pre-wrap;word-break:break-all"></pre>`,
+    exec ? '执行命令' : '填入终端',
+    () => {
+      const vals = readVals();
+      Object.entries(vals).forEach(([k, v]) => snippetVarCache.set(k, v));
+      const rendered = applySnippetVars(rawCommand, vals);
+      closeSubModal();
+      switchView('term');
+      sendToActiveTerminal(exec ? rendered + '\n' : rendered);
+    }
+  );
+  setTimeout(() => {
+    const updatePreview = () => {
+      const pv = $('sn-var-preview');
+      if (pv) pv.textContent = applySnippetVars(rawCommand, readVals());
+    };
+    const inputs = [...document.querySelectorAll('.sn-var-input')];
+    inputs.forEach(inp => {
+      inp.addEventListener('input', updatePreview);
+      inp.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); $('sub-modal-ok')?.click(); }
+      });
+    });
+    updatePreview();
+    inputs[0]?.focus();
+    inputs[0]?.select?.();
+  }, 30);
+  return true;
+}
 
 function sendToActiveTerminal(text) {
   if (!activeSessionId || !sessions.has(activeSessionId) || sessions.get(activeSessionId).disconnected) {
@@ -3757,7 +3834,7 @@ async function refreshSnippets() {
         '<button class="card-btn act-edit">编辑</button>' +
         '<button class="card-btn danger act-del">删除</button>' +
         '</div>';
-      card.querySelector('.act-run').addEventListener('click', () => sendToActiveTerminal(s.command + '\n'));
+      card.querySelector('.act-run').addEventListener('click', () => runSnippetWithVars(s.command, { exec: true, title: s.label }));
       card.querySelector('.act-copy').addEventListener('click', () => {
         navigator.clipboard?.writeText(s.command);
         showToast('已复制命令', 'info');
@@ -5218,10 +5295,10 @@ async function renderTermSidebarSnippets() {
       btn.className = 'drawer-item';
       btn.title = '左键运行 / 右键填入';
       btn.innerHTML = `<div class="dn">${escapeHtml(sn.label)}</div><div class="dc">${escapeHtml(sn.command)}</div>`;
-      btn.addEventListener('click', () => sendToActiveTerminal(sn.command + '\n'));
+      btn.addEventListener('click', () => runSnippetWithVars(sn.command, { exec: true, title: sn.label }));
       btn.addEventListener('contextmenu', e => {
         e.preventDefault();
-        sendToActiveTerminal(sn.command);
+        runSnippetWithVars(sn.command, { exec: false, title: sn.label });
       });
       listEl.appendChild(btn);
     });
@@ -6408,6 +6485,10 @@ function applyCmdHistoryItem(item, exec = false) {
   if (!item || !activeSessionId) return;
   const sid = activeSessionId;
   closeCmdHistoryPopup();
+  if (item.kind === 'snippet' && extractSnippetVars(item.cmd).length > 0) {
+    runSnippetWithVars(item.cmd, { exec, title: item.label || '' });
+    return;
+  }
   sendTerminalInput(sid, exec ? item.cmd + '\n' : item.cmd);
   sessions.get(sid)?.term.focus();
 }
@@ -6667,9 +6748,8 @@ function buildPaletteItems(query = '') {
       sub: sn.command,
       action: () => {
         if (!activeSessionId) return showToast('请先打开一个终端会话', 'info');
-        sendTerminalInput(activeSessionId, sn.command);
         switchView('term');
-        sessions.get(activeSessionId)?.term.focus();
+        runSnippetWithVars(sn.command, { exec: false, title: sn.label });
       },
     });
   });

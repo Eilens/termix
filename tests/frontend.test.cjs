@@ -847,3 +847,17 @@ test('reorderSessionTab updates both Map cycling order and DOM order', () => {
   assert.deepEqual([...run('[...sessions.keys()]')], ['a', 'b', 'c']);
   assert.equal(ctx.reorderSessionTab('a', 'a', false), false);
 });
+
+test('extractSnippetVars and applySnippetVars handle defaults, duplicates, and $ chars safely', () => {
+  const { ctx } = fixture();
+  const tpl = 'docker logs -f {{container}} --tail {{lines:100}} && echo {{container}}';
+  const vars = JSON.parse(JSON.stringify(ctx.extractSnippetVars(tpl)));
+  assert.deepEqual(vars, [
+    { name: 'container', defaultValue: '' },
+    { name: 'lines', defaultValue: '100' },
+  ]);
+  const out = ctx.applySnippetVars(tpl, { container: 'api-$1', lines: '50' });
+  assert.equal(out, 'docker logs -f api-$1 --tail 50 && echo api-$1');
+  const withDefault = ctx.applySnippetVars(tpl, { container: 'web' });
+  assert.equal(withDefault, 'docker logs -f web --tail 100 && echo web');
+});
