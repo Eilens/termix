@@ -960,3 +960,21 @@ test('isEncryptedBackupText identifies encrypted backup envelopes safely', () =>
   assert.equal(ctx.isEncryptedBackupText('{"app":"Termix","hosts":[]}'), false);
   assert.equal(ctx.isEncryptedBackupText('not json'), false);
 });
+
+test('refreshTermLogUI renders usage, default 500 MB cap, and directory path', async () => {
+  const { $, ctx, pending } = fixture();
+  const p = ctx.refreshTermLogUI();
+  assert.equal(pending[0].cmd, 'term_log_status');
+  pending[0].resolve({
+    dir: 'C:\\Users\\demo\\AppData\\Roaming\\com.termix.app\\logs',
+    file_count: 4,
+    total_bytes: 12 * 1024 * 1024,
+    enabled: true,
+    max_mb: 500,
+  });
+  await p;
+  assert.equal($('set-autolog-enabled').checked, true);
+  assert.equal($('set-autolog-max-mb').value, '500');
+  assert.match($('autolog-status').textContent, /12\.0 MB \/ 500 MB/);
+  assert.match($('autolog-status').textContent, /4 个文件/);
+});

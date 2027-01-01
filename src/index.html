@@ -759,6 +759,33 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
           </section>
 
           <section class="settings-section">
+            <h3>终端日志自动轮转 <span class="section-meta">AUTO LOG</span></h3>
+            <div class="settings-card">
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">按日期自动保存终端输出</div>
+                  <div class="setting-desc">按 UTC 日期切分 <code>YYYY-MM-DD_*.log</code>（自动剥离 ANSI 控制序列），超限时按最旧日期自动清理</div>
+                </div>
+                <div class="setting-ctrl">
+                  <label class="inline-check"><input id="set-autolog-enabled" type="checkbox" checked> 启用</label>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">总体日志容量上限（MB）</div>
+                  <div class="setting-desc" id="autolog-status">当前占用：统计中…（默认 500 MB，范围 10 – 10240 MB）</div>
+                </div>
+                <div class="setting-ctrl">
+                  <input id="set-autolog-max-mb" type="number" min="10" max="10240" step="10" value="500" style="width:92px">
+                  <button id="btn-autolog-save" class="btn-primary-sm" type="button">保存</button>
+                  <button id="btn-autolog-open" class="btn-tool" type="button">打开目录</button>
+                  <button id="btn-autolog-clear" class="btn-tool" type="button">清空日志</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <h3>备份与迁移 <span class="section-meta">JSON</span></h3>
             <div class="settings-card">
               <div class="setting-row">

@@ -5222,6 +5222,7 @@ function renderSettingsView() {
     tb.appendChild(tr);
   });
   applyAppearance();
+  refreshTermLogUI();
 }
 
 $('set-lang')?.addEventListener('change', e => {
@@ -7697,6 +7698,61 @@ function syncMonitorUI() {
 $('btn-term-monitor')?.addEventListener('click', () => {
   monitorEnabled = !monitorEnabled;
   syncMonitorUI();
+});
+
+// ---- 终端日志按日期自动轮转与总容量上限（默认 500 MB） ----
+async function refreshTermLogUI() {
+  const statusEl = $('autolog-status');
+  if (!statusEl) return;
+  try {
+    const st = await invoke('term_log_status');
+    if ($('set-autolog-enabled')) $('set-autolog-enabled').checked = !!st.enabled;
+    if ($('set-autolog-max-mb')) $('set-autolog-max-mb').value = String(st.max_mb || 500);
+    statusEl.textContent = `当前占用：${formatBytes(st.total_bytes || 0)} / ${st.max_mb || 500} MB（${st.file_count || 0} 个文件）· ${st.dir || ''}`;
+  } catch (err) {
+    statusEl.textContent = `读取日志状态失败：${err}`;
+  }
+}
+
+async function saveTermLogConfig() {
+  const enabled = !!$('set-autolog-enabled')?.checked;
+  const rawMb = parseInt($('set-autolog-max-mb')?.value, 10);
+  if (!Number.isFinite(rawMb) || rawMb < 10 || rawMb > 10240) {
+    showToast('日志总容量上限必须在 10 MB 到 10240 MB 之间');
+    return;
+  }
+  try {
+    const st = await invoke('term_log_update_config', { enabled, maxMb: rawMb });
+    if ($('autolog-status')) {
+      $('autolog-status').textContent = `当前占用：${formatBytes(st.total_bytes || 0)} / ${st.max_mb} MB（${st.file_count || 0} 个文件）· ${st.dir || ''}`;
+    }
+    showToast(`自动日志已${st.enabled ? '启用' : '关闭'}，容量上限 ${st.max_mb} MB`, 'info');
+  } catch (err) {
+    showToast(`保存日志设置失败：${err}`);
+  }
+}
+
+$('set-autolog-enabled')?.addEventListener('change', saveTermLogConfig);
+$('btn-autolog-save')?.addEventListener('click', saveTermLogConfig);
+$('btn-autolog-open')?.addEventListener('click', async () => {
+  try { await invoke('term_log_open_dir'); } catch (err) { showToast(`打开目录失败：${err}`); }
+});
+$('btn-autolog-clear')?.addEventListener('click', async () => {
+  const ok = await showConfirm({
+    title: '清空自动保存的终端日志？',
+    message: '将删除日志目录下的全部 .log 文件（不可恢复）。',
+    confirmText: '清空',
+    cancelText: '取消',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const count = await invoke('term_log_clear');
+    await refreshTermLogUI();
+    showToast(`已清空 ${count} 个日志文件`, 'info');
+  } catch (err) {
+    showToast(`清空失败：${err}`);
+  }
 });
 
 // ---- 主机簿 / Snippets JSON 备份导出与导入（支持 AES-256-GCM 加密备份） ----

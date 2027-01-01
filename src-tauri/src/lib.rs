@@ -2,6 +2,7 @@ pub mod bastion;
 pub mod db;
 pub mod extras;
 pub mod ssh;
+pub mod term_log;
 pub mod updater;
 pub mod vault;
 pub mod zmodem;
@@ -313,6 +314,7 @@ async fn connect_core(
     //   - handle 在任务结束时 drop，连接随之关闭
     let z_store = state_zmodem.inner().clone();
     let ready_store_c = ready_state.inner().clone();
+    let term_log_c = app.state::<term_log::TermLogStore>().inner().clone();
     tauri::async_runtime::spawn(async move {
         let sid = id.clone();
         let app = app.clone();
@@ -344,6 +346,7 @@ async fn connect_core(
                                 }
                                 continue;
                             }
+                            term_log_c.append_chunk(&sid, &target_label, &data);
                             let b64 = base64::engine::general_purpose::STANDARD.encode(&data);
                             let _ = app.emit(format!("ssh-data-{sid}").as_str(), b64);
                         }
@@ -2595,6 +2598,66 @@ fn known_hosts_list(state: State<'_, DbState>) -> Result<Vec<(String, String)>, 
 }
 
 #[tauri::command]
+fn term_log_status(store: State<'_, term_log::TermLogStore>) -> term_log::TermLogStatus {
+    store.status()
+}
+
+#[tauri::command]
+fn term_log_update_config(
+    enabled: bool,
+    max_mb: u64,
+    store: State<'_, term_log::TermLogStore>,
+    db_state: State<'_, DbState>,
+) -> Result<term_log::TermLogStatus, String> {
+    let status = store.update_config(enabled, max_mb)?;
+    let conn = db_state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
+    db::set_setting(
+        &conn,
+        term_log::SETTING_AUTO_LOG_ENABLED,
+        if status.enabled { "true" } else { "false" },
+    )?;
+    db::set_setting(
+        &conn,
+        term_log::SETTING_AUTO_LOG_MAX_MB,
+        &status.max_mb.to_string(),
+    )?;
+    Ok(status)
+}
+
+#[tauri::command]
+fn term_log_clear(store: State<'_, term_log::TermLogStore>) -> Result<usize, String> {
+    store.clear_all()
+}
+
+#[tauri::command]
+fn term_log_open_dir(store: State<'_, term_log::TermLogStore>) -> Result<(), String> {
+    let dir = store.dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建日志目录失败: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("打开日志目录失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn known_host_delete(target: String, state: State<'_, DbState>) -> Result<(), String> {
     let conn = state.0.lock().map_err(|_| "数据库被锁定".to_string())?;
     conn.execute("DELETE FROM known_hosts WHERE target = ?1", rusqlite::params![target])
@@ -2652,6 +2715,23 @@ pub fn run() {
                     }
                 }
             }
+            let (auto_log_enabled, auto_log_max_mb) = match db::get_all_settings(&conn) {
+                Ok(map) => (
+                    term_log::parse_enabled_setting(
+                        map.get(term_log::SETTING_AUTO_LOG_ENABLED).map(String::as_str),
+                    ),
+                    term_log::parse_max_mb_setting(
+                        map.get(term_log::SETTING_AUTO_LOG_MAX_MB).map(String::as_str),
+                    ),
+                ),
+                Err(_) => (
+                    term_log::DEFAULT_AUTO_LOG_ENABLED,
+                    term_log::DEFAULT_AUTO_LOG_MAX_MB,
+                ),
+            };
+            let log_store =
+                term_log::TermLogStore::new(dir.join("logs"), auto_log_enabled, auto_log_max_mb);
+            app.manage(log_store);
             app.manage(DbState(Arc::new(Mutex::new(conn))));
             Ok(())
         })
@@ -2670,6 +2750,10 @@ pub fn run() {
             ssh_auth_prompt_respond,
             ssh_config_preview,
             save_terminal_log,
+            term_log_status,
+            term_log_update_config,
+            term_log_clear,
+            term_log_open_dir,
             sftp_list,
             sftp_read_preview,
             sftp_read_text,
