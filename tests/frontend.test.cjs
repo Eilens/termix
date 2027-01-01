@@ -861,3 +861,24 @@ test('extractSnippetVars and applySnippetVars handle defaults, duplicates, and $
   const withDefault = ctx.applySnippetVars(tpl, { container: 'web' });
   assert.equal(withDefault, 'docker logs -f web --tail 100 && echo web');
 });
+
+test('CSV export/import handles Excel BOM, quotes, formula neutralization, and metadata', () => {
+  const { ctx, run } = fixture();
+  run("hostMeta = { '1': { starred: true, tag: '生产', color: '#ef4444' } };");
+  const csv = ctx.buildHostsCsv([
+    { id: 1, label: 'Web, "Main"', group_name: 'Prod', hostname: '10.0.0.1', port: 2222, username: 'ops', auth_type: 'key', key_path: '~/.ssh/id_ed25519' },
+    { id: 2, label: '=SUM(A1)', group_name: '默认', hostname: '10.0.0.2', port: 22, username: 'root', auth_type: 'password', key_path: null },
+  ]);
+  assert.equal(csv.startsWith('\uFEFF'), true);
+  assert.equal(csv.includes("'=SUM(A1)"), true);
+  assert.equal(csv.includes('"Web, ""Main"""'), true);
+
+  const parsed = JSON.parse(JSON.stringify(ctx.parseHostsCsv(csv)));
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].label, 'Web, "Main"');
+  assert.equal(parsed[0].port, 2222);
+  assert.equal(parsed[0].starred, true);
+  assert.equal(parsed[0].tag, '生产');
+  assert.equal(parsed[1].auth_type, 'password');
+  assert.deepEqual(JSON.parse(JSON.stringify(ctx.parseHostsCsv('foo,bar\n1,2'))), []);
+});

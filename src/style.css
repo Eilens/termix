@@ -297,7 +297,9 @@ body {
   opacity: 0; transition: opacity .12s;
 }
 .host-card:hover .card-actions,
-.host-card.selected .card-actions { opacity: 1; }
+.host-card.selected .card-actions,
+.host-card.is-starred .card-actions { opacity: 1; }
+.host-card.is-starred:not(:hover):not(.selected) .card-edit-btn { opacity: 0; pointer-events: none; }
 .card-edit-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 26px; height: 26px; border: none; border-radius: 6px;

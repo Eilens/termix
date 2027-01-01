@@ -773,6 +773,17 @@ drwxr-xr-x  4 root root  4096 Dec 24 13:37 config/
                   <input id="backup-file-input" type="file" accept=".json,application/json" hidden>
                 </div>
               </div>
+              <div class="setting-row">
+                <div>
+                  <div class="setting-label">主机列表 CSV 批量导入导出（兼容 Excel）</div>
+                  <div class="setting-desc">导出主机地址、分组、用户名、认证方式、收藏与环境标签（不含密码）；导入自动去重</div>
+                </div>
+                <div class="setting-ctrl">
+                  <button id="btn-csv-export" class="btn-tool" type="button">导出 CSV</button>
+                  <button id="btn-csv-import" class="btn-tool" type="button">导入 CSV</button>
+                  <input id="csv-file-input" type="file" accept=".csv,text/csv" hidden>
+                </div>
+              </div>
             </div>
           </section>
 

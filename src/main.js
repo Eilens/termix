@@ -2982,7 +2982,7 @@ function openHostTagModal(h) {
 function makeHostCard(h, isRecent) {
   const card = document.createElement('div');
   const hm = getHostMeta(h.id);
-  card.className = 'host-card' + (selectedHostId === h.id ? ' selected' : '') + (hm.color ? ' has-env' : '');
+  card.className = 'host-card' + (selectedHostId === h.id ? ' selected' : '') + (hm.color ? ' has-env' : '') + (hm.starred ? ' is-starred' : '');
   if (hm.color && card.style?.setProperty) card.style.setProperty('--env-color', hm.color);
   card.dataset.hostId = String(h.id);
   const ic = pickHostIcon(h);
@@ -7489,6 +7489,168 @@ $('backup-file-input')?.addEventListener('change', async e => {
     showToast(`导入完成：新增分组 ${res.groups_added}、主机 ${res.hosts_added}、Snippets ${res.snippets_added}`, 'info');
   } catch (err) {
     showToast(`导入失败：${err}`);
+  }
+});
+
+/* ---- 主机列表 CSV 批量导入 / 导出（RFC-4180，兼容 Excel UTF-8 BOM，不含密码） ---- */
+function csvEscapeCell(val) {
+  const s = val == null ? '' : String(val);
+  // 防 Excel 公式注入（以 = + - @ 开头的文本加上单引号前缀）
+  const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return /[",\r\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
+function parseCsvRows(text) {
+  const src = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (src[i + 1] === '"') { cell += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(cell);
+      cell = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      row.push(cell);
+      if (row.some(c => c.trim() !== '')) rows.push(row);
+      row = [];
+      cell = '';
+    } else {
+      cell += ch;
+    }
+  }
+  row.push(cell);
+  if (row.some(c => c.trim() !== '')) rows.push(row);
+  return rows;
+}
+
+function buildHostsCsv(hosts = allHosts) {
+  const header = ['label', 'group', 'hostname', 'port', 'username', 'auth_type', 'key_path', 'starred', 'tag', 'tag_color'];
+  const lines = [header.join(',')];
+  hosts.forEach(h => {
+    const hm = getHostMeta(h.id);
+    lines.push([
+      h.label || '',
+      h.group_name || '默认',
+      h.hostname || '',
+      h.port || 22,
+      h.username || 'root',
+      h.auth_type || 'password',
+      h.key_path || '',
+      hm.starred ? '1' : '0',
+      hm.tag || '',
+      hm.color || '',
+    ].map(csvEscapeCell).join(','));
+  });
+  return '\uFEFF' + lines.join('\r\n') + '\r\n';
+}
+
+function parseHostsCsv(csvText) {
+  const rows = parseCsvRows(csvText);
+  if (rows.length < 2) return [];
+  const headers = rows[0].map(h => h.trim().toLowerCase());
+  const idx = name => headers.indexOf(name);
+  const iHost = idx('hostname') !== -1 ? idx('hostname') : idx('host');
+  if (iHost === -1) return [];
+  const items = [];
+  for (let r = 1; r < rows.length; r++) {
+    const cols = rows[r];
+    const get = name => {
+      const i = idx(name);
+      return i === -1 ? '' : String(cols[i] ?? '').trim();
+    };
+    const hostname = String(cols[iHost] ?? '').trim();
+    if (!hostname) continue;
+    const rawPort = parseInt(get('port'), 10);
+    const port = Number.isFinite(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 22;
+    const authRaw = get('auth_type').toLowerCase();
+    const keyPath = get('key_path');
+    const auth_type = authRaw === 'key' || (!!keyPath && authRaw !== 'password') ? 'key' : 'password';
+    const starredRaw = get('starred').toLowerCase();
+    items.push({
+      label: get('label') || hostname,
+      group_name: get('group') || get('group_name') || '默认',
+      hostname,
+      port,
+      username: get('username') || get('user') || 'root',
+      auth_type,
+      key_path: auth_type === 'key' ? (keyPath || null) : null,
+      starred: starredRaw === '1' || starredRaw === 'true' || starredRaw === 'yes',
+      tag: get('tag'),
+      tag_color: get('tag_color'),
+    });
+  }
+  return items;
+}
+
+$('btn-csv-export')?.addEventListener('click', async () => {
+  try {
+    const hosts = await invoke('host_list');
+    allHosts = hosts;
+    const csv = buildHostsCsv(hosts);
+    const d = new Date();
+    const p = n => String(n).padStart(2, '0');
+    const filename = `termix_hosts_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.csv`;
+    const savedPath = await invoke('save_terminal_log', { filename, content: csv });
+    showToast(`已导出 ${hosts.length} 台主机到 CSV：${savedPath}（不含密码）`, 'info');
+  } catch (err) {
+    showToast(`导出 CSV 失败：${err}`);
+  }
+});
+
+$('btn-csv-import')?.addEventListener('click', () => $('csv-file-input')?.click());
+$('csv-file-input')?.addEventListener('change', async e => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = parseHostsCsv(text);
+    if (!parsed.length) {
+      showToast('CSV 未解析到有效主机（需包含 hostname/host 表头）');
+      return;
+    }
+    const existing = new Set(allHosts.map(h => `${h.hostname}:${h.port}:${h.username}`));
+    let added = 0;
+    let skipped = 0;
+    for (const item of parsed) {
+      const k = `${item.hostname}:${item.port}:${item.username}`;
+      if (existing.has(k)) { skipped++; continue; }
+      const newId = await invoke('host_save', {
+        input: {
+          id: null,
+          label: item.label,
+          group_name: item.group_name,
+          hostname: item.hostname,
+          port: item.port,
+          username: item.username,
+          auth_type: item.auth_type,
+          key_path: item.key_path,
+          jump_host_id: null,
+          secret: null,
+        },
+      });
+      existing.add(k);
+      if (newId != null && (item.starred || item.tag)) {
+        setHostMeta(newId, { starred: item.starred, tag: item.tag, color: item.tag_color || '#ef4444' });
+      }
+      added++;
+    }
+    await refreshHosts();
+    showToast(`CSV 导入完成：新增 ${added} 台，跳过重复 ${skipped} 台`, 'info');
+  } catch (err) {
+    showToast(`导入 CSV 失败：${err}`);
   }
 });
 
